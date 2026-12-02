@@ -46,12 +46,12 @@ impl crate::Client {
             ACCEPT_LANGUAGE,
             "en-GB,en-US;q=0.9,en;q=0.8".parse().unwrap(),
         );
-        headers.insert(HOST, "nepalstock.com".parse().unwrap());
+        headers.insert(HOST, crate::client::HOST.parse().unwrap());
         headers.insert(
             REFERER,
             match options.referer {
-                Some(r) => format!("https://nepalstock.com{}", r),
-                None => "https://nepalstock.com/".to_string(),
+                Some(r) => format!("https://{}{}", crate::client::HOST, r),
+                None => format!("https://{}/", crate::client::HOST),
             }
             .parse()
             .unwrap(),
@@ -108,7 +108,10 @@ impl crate::Client {
             Some(body) => {
                 headers.insert(CONTENT_TYPE, "application/json".parse().unwrap());
                 headers.insert(CONTENT_LENGTH, body.len().to_string().parse().unwrap());
-                headers.insert(ORIGIN, "https://nepalstock.com".parse().unwrap());
+                headers.insert(
+                    ORIGIN,
+                    format!("https://{}", crate::client::HOST).parse().unwrap(),
+                );
                 reqkit::Bytes::from(body.clone())
             }
             None => reqkit::Bytes::new(),

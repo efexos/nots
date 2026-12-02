@@ -1,5 +1,8 @@
 use nots::Client;
-use std::{error::Error, time::Duration};
+use std::{
+    error::Error,
+    time::{Duration, Instant},
+};
 use tracing_subscriber::EnvFilter;
 
 const DOWNLOAD_TIMEOUT: Duration = Duration::from_secs(180);
@@ -60,6 +63,89 @@ async fn download_todays_floorsheet() -> Result<(), Box<dyn Error>> {
     tracing::info!(
         elapsed_seconds = started.elapsed().as_secs_f64(),
         "floorsheet download completed"
+    );
+
+    Ok(())
+}
+
+#[tokio::test]
+async fn view_market_depth() -> Result<(), Box<dyn Error>> {
+    init_tracing();
+    let client = client_for_download().await?;
+
+    tracing::info!("fetching securities list");
+    let securities_started = Instant::now();
+    let securities = client.securities(false, Some(false)).await?;
+    tracing::info!(
+        security_count = securities.len(),
+        elapsed_ms = securities_started.elapsed().as_millis(),
+        "securities list fetched"
+    );
+
+    let Some(stock) = securities
+        .iter()
+        .find(|security| security.symbol == "SAPIL")
+    else {
+        tracing::error!(symbol = "SAPIL", "security not found in exchange listing");
+        return Err("SAPIL not found in securities".into());
+    };
+    tracing::info!(symbol = %stock.symbol, security_id = stock.id, "selected security");
+
+    let details_started = Instant::now();
+    let details = client.security_details(stock.id).await?;
+    tracing::info!(
+        security_id = stock.id,
+        ltp = %details.security_mcs_data.last_traded_price,
+        elapsed_ms = details_started.elapsed().as_millis(),
+        "security details fetched"
+    );
+    tracing::debug!(
+        security_id = stock.id,
+        ?details,
+        "security details response"
+    );
+
+    tracing::info!(
+        security_id = stock.id,
+        symbol = %stock.symbol,
+        alternate_order_book = false,
+        "requesting market depth"
+    );
+    let depth_started = Instant::now();
+    let market_depth =
+        match tokio::time::timeout(DOWNLOAD_TIMEOUT, client.market_depth(false, stock.id)).await {
+            Ok(Ok(depth)) => depth,
+            Ok(Err(error)) => {
+                tracing::error!(
+                    security_id = stock.id,
+                    elapsed_ms = depth_started.elapsed().as_millis(),
+                    error = %error,
+                    "market depth request failed"
+                );
+                return Err(error.into());
+            }
+            Err(error) => {
+                tracing::error!(
+                    security_id = stock.id,
+                    timeout_seconds = DOWNLOAD_TIMEOUT.as_secs(),
+                    elapsed_ms = depth_started.elapsed().as_millis(),
+                    error = %error,
+                    "market depth request timed out"
+                );
+                return Err(error.into());
+            }
+        };
+    tracing::info!(
+        security_id = stock.id,
+        bid_levels = market_depth.market_depth.buy_market_depth_list.len(),
+        ask_levels = market_depth.market_depth.sell_market_depth_list.len(),
+        elapsed_ms = depth_started.elapsed().as_millis(),
+        "market depth fetched"
+    );
+    tracing::debug!(
+        security_id = stock.id,
+        ?market_depth,
+        "market depth response"
     );
 
     Ok(())

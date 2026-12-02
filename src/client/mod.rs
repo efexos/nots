@@ -12,7 +12,7 @@ use std::sync::Arc;
 use tokio::sync::{Mutex, OnceCell, RwLock};
 use ua::{UaStrictness::BestEffort, build_user_agent};
 
-const HOST: &str = "nepalstock.com";
+pub(crate) const HOST: &str = "nepalstock.com";
 const PERSISTENCE_NAMESPACE: &str = "nots";
 const PERSISTENCE_FILE: &str = "client_state.postcard";
 
