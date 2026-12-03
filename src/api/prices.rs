@@ -85,6 +85,29 @@ impl Client {
         Ok(())
     }
 
+    /// Downloads all prices for a specific business date into a date-named JSON file.
+    ///
+    /// The file uses the provided date. If the service returns no prices, the empty result is saved.
+    pub async fn download_today_prices_date(
+        &self,
+        date: &str,
+        directory: impl AsRef<Path>,
+    ) -> Result<(), ClientError> {
+        let prices = self.fetch_all_prices_for_date(Some(date)).await?;
+
+        let date = prices
+            .first()
+            .map(|price| price.business_date.clone())
+            .unwrap_or_else(|| jiff::ZonedDateTime::now().date().to_string());
+        let directory = directory.as_ref();
+        tokio::fs::create_dir_all(directory).await?;
+        let file_path = directory.join(format!("{date}.json"));
+        let content = serde_json::to_vec_pretty(&prices)?;
+        tokio::fs::write(file_path, content).await?;
+
+        Ok(())
+    }
+
     /// Downloads recent daily prices into date-named JSON files.
     ///
     /// The method starts with the latest available business date and walks backward until

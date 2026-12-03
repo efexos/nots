@@ -26,6 +26,26 @@ async fn client_for_download() -> Result<Client, Box<dyn Error>> {
 }
 
 #[tokio::test]
+async fn download_todays_price_date() -> Result<(), Box<dyn Error>> {
+    init_tracing();
+    let client = client_for_download().await?;
+
+    tracing::info!(directory = "data/prices", "starting daily-price download");
+    let started = std::time::Instant::now();
+    tokio::time::timeout(
+        DOWNLOAD_TIMEOUT,
+        client.download_today_prices_date("2026-12-02", "data/prices"),
+    )
+    .await??;
+    tracing::info!(
+        elapsed_seconds = started.elapsed().as_secs_f64(),
+        "daily-price download completed"
+    );
+
+    Ok(())
+}
+
+#[tokio::test]
 async fn download_todays_prices() -> Result<(), Box<dyn Error>> {
     init_tracing();
     let client = client_for_download().await?;

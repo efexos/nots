@@ -10,7 +10,7 @@ readme = "README.md"
 keywords = ["nepse", "market-data", "finance", "async"]
 
 [dependencies]
-jiff = "1.0.3"
+jiff = "1.1.0"
 persistx = "0.1.1"
 reqkit = "0.1.2"
 serde = { version = "1.0.229", features = ["derive"] }
