@@ -1,6 +1,6 @@
 [package]
 name = "nots"
-version = "0.2.3"
+version = "0.2.4"
 edition = "2024"
 rust-version = "1.85"
 license = "MIT OR Apache-2.0"
@@ -14,14 +14,14 @@ exclude = ["/data/"]
 
 [dependencies]
 jiff = "1.1.1"
-persistx = "0.1.1"
-reqkit = "0.1.2"
+persistx = "0.1.3"
+reqkit = "0.1.4"
 serde = { version = "1.0.230", features = ["derive"] }
 serde_json = "1.0.157"
 thiserror = "2.0.21"
 tokio = { version = "1.54.1", features = ["fs", "rt", "sync", "time"] }
 tracing = "0.1.44"
-ua = "0.1.5"
+ua = "0.1.6"
 
 [target.'cfg(windows)'.dependencies]
 wasmer = { version = "7.6.0", default-features = false, features = ["v8-default"] }
