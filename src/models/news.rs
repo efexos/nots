@@ -1,8 +1,15 @@
 //! Exchange notices, company disclosures, and press-release response models.
 
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize};
 
 use crate::models::pagination::PageResponse;
+
+fn deserialize_nullable_string<'de, D>(deserializer: D) -> Result<String, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    Ok(Option::<String>::deserialize(deserializer)?.unwrap_or_default())
+}
 
 /// Exchange notice, including optional attachment and type metadata.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -54,8 +61,10 @@ pub struct ExchangeMessage {
     /// Message identifier.
     pub id: u64,
     /// Message content.
+    #[serde(default, deserialize_with = "deserialize_nullable_string")]
     pub message_body: String,
     /// Message title.
+    #[serde(default, deserialize_with = "deserialize_nullable_string")]
     pub message_title: String,
     /// Optional encrypted attachment identifier.
     pub encrypted_id: Option<String>,
@@ -66,6 +75,7 @@ pub struct ExchangeMessage {
     /// Optional remarks from the exchange.
     pub remarks: Option<String>,
     /// Date the message was added.
+    #[serde(default, deserialize_with = "deserialize_nullable_string")]
     pub added_date: String,
     /// Optional approval date.
     pub approved_date: Option<String>,
@@ -84,14 +94,19 @@ pub struct CompanyNews {
     #[serde(default)]
     pub application_document_details_list: Vec<ApplicationDocument>,
     /// Headline text.
+    #[serde(default, deserialize_with = "deserialize_nullable_string")]
     pub news_headline: String,
     /// News content.
+    #[serde(default, deserialize_with = "deserialize_nullable_string")]
     pub news_body: String,
     /// Date the entry was added.
+    #[serde(default, deserialize_with = "deserialize_nullable_string")]
     pub added_date: String,
     /// Source label.
+    #[serde(default, deserialize_with = "deserialize_nullable_string")]
     pub news_source: String,
     /// Last modification date.
+    #[serde(default, deserialize_with = "deserialize_nullable_string")]
     pub modified_date: String,
     /// Optional approval date.
     pub approved_date: Option<String>,

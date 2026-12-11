@@ -26,6 +26,28 @@ async fn client_for_download() -> Result<Client, Box<dyn Error>> {
 }
 
 #[tokio::test]
+async fn news_disclosures() -> Result<(), Box<dyn Error>> {
+    init_tracing();
+    let client = client_for_download().await?;
+
+    tracing::info!("fetching exchange messages and company disclosures");
+    let started = std::time::Instant::now();
+    let response = tokio::time::timeout(DOWNLOAD_TIMEOUT, client.news_disclosures()).await??;
+
+    let exchange_message_count = response.exchange_messages.len();
+    let company_news_count = response.company_news.len();
+    tracing::info!(
+        exchange_message_count,
+        company_news_count,
+        elapsed_seconds = started.elapsed().as_secs_f64(),
+        "news disclosures fetched"
+    );
+    tracing::debug!(?response, "news disclosures response");
+
+    Ok(())
+}
+
+#[tokio::test]
 async fn download_todays_price_date() -> Result<(), Box<dyn Error>> {
     init_tracing();
     let client = client_for_download().await?;
