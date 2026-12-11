@@ -8,6 +8,7 @@ use crate::{
     },
 };
 
+/// Builds the security-listing query path with delisted and optional promoter filters.
 fn securities_path(non_delisted: bool, non_promoter: Option<bool>) -> String {
     let mut path = format!(
         "/api/nots/security?nonDelisted={}",
@@ -22,16 +23,21 @@ fn securities_path(non_delisted: bool, non_promoter: Option<bool>) -> String {
     path
 }
 
+/// Builds the security-detail endpoint path for `security_id`.
 fn security_details_path(security_id: u64) -> String {
     format!("/api/nots/security/{security_id}")
 }
 
+/// Builds the daily trade-statistics endpoint path for `security_id`.
 fn daily_trade_statistics_path(security_id: u64) -> String {
     format!("/api/nots/securityDailyTradeStat/{security_id}")
 }
 
 impl Client {
-    /// Lists securities with delisted and promoter filters.
+    /// Lists securities filtered by `non_delisted` and optional `non_promoter` flags.
+    ///
+    /// Set `non_delisted` to `true` to exclude delisted listings, and optionally set
+    /// `non_promoter` to filter promoter shares.
     pub async fn securities(
         &self,
         non_delisted: bool,

@@ -14,6 +14,7 @@ use crate::{
 use std::path::Path;
 use tokio::task::JoinSet;
 
+/// Builds the floorsheet query path from optional filter, pagination, and sort parameters.
 fn floorsheet_page_path(options: FloorsheetOptions) -> String {
     let page = options.page.map(|page| page.to_string());
     let size = options.size.map(|size| size.to_string());

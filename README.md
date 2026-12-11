@@ -1,49 +1,258 @@
 # nots
 
-An asynchronous Rust client for Nepal Stock Exchange (NEPSE) market data and notices.
+[![Crates.io](https://img.shields.io/crates/v/nots.svg)](https://crates.io/crates/nots)
+[![Docs.rs](https://docs.rs/nots/badge.svg)](https://docs.rs/nots)
+[![License](https://img.shields.io/crates/l/nots.svg)](#license)
+
+An unofficial asynchronous Rust client for querying Nepal Stock Exchange (NEPSE) market data and notices.
+
+## Disclaimer
+
+> **Important:** `nots` is an independent, unofficial open-source project created strictly for **educational and research purposes**. It is **not affiliated with, endorsed by, sponsored by, or otherwise connected to Nepal Stock Exchange Limited (NEPSE)** or any related organization.
+>
+> All market data, notices, and trademarks belong to their respective owners. Users are solely responsible for complying with applicable laws, regulations, and upstream terms of service when using this library.
 
 ## Features
 
-- Typed methods for market status, indices, rankings, securities, market depth, news, prices, and floorsheets.
-- Shared session state across `Client` clones, with initial authentication coordinated so concurrent first requests authenticate once.
-- Concurrent requests through the same client; independent endpoint calls borrow the client immutably.
-- Paginated price and floorsheet downloads with a bounded number of concurrent page requests.
+- **Typed asynchronous API** across market status, indices, rankings, market/sector summaries, securities, order-book depth, notices, disclosures, press releases, daily prices, and floorsheets.
+- **Shared session state across `Client` clones** (`Arc`-backed `RwLock` session state, `Mutex` single-flight authentication gate, `OnceCell`-cached WebAssembly module, and pooled HTTPS transport via `reqkit`).
+- **Persistent session & User-Agent state** stored locally via `persistx` (`<config_dir>/nots/client_state.postcard`), with automatic `401` token refresh and fallback re-authentication.
+- **Bounded concurrent pagination** for daily-price and floorsheet downloads (up to 3 concurrent in-flight page requests, 100 ms start pacing, and up to 6 attempts with exponential backoff on transient transport failures).
+- **Cross-platform WebAssembly token reconstruction** via `wasmer` (`v8-default` on Windows).
 
-## Usage
+## TLS Certificates (`certs/`)
 
-Create the client and call endpoints from an active Tokio runtime:
+The upstream host (`nepalstock.com`) presents only its **leaf TLS certificate** during the TLS handshake without sending the intermediate CA certificate (**GeoTrust TLS RSA CA G1**). Because `nots` uses strict OS-verified TLS (`reqkit` / `rustls-platform-verifier`), environments that do not automatically fetch missing intermediates via AIA (or containers/minimal OS installs) may fail TLS verification until the intermediate CA certificate is installed in the system or user certificate store.
+
+This repository and crate bundle the intermediate CA certificate in both formats:
+
+- [`certs/GeoTrustTLSRSACAG1.pem`](certs/GeoTrustTLSRSACAG1.pem) (PEM format)
+- [`certs/GeoTrustTLSRSACAG1.der`](certs/GeoTrustTLSRSACAG1.der) (DER format)
+
+### Certificate Details
+
+- **Subject:** `C=US, O=DigiCert Inc, OU=www.digicert.com, CN=GeoTrust TLS RSA CA G1`
+- **Issuer:** `C=US, O=DigiCert Inc, OU=www.digicert.com, CN=DigiCert Global Root G2`
+- **Validity:** `Nov 2 12:23:37 2017 GMT` – `Nov 2 12:23:37 2027 GMT`
+- **SHA-256 Fingerprint:** `C0:6E:30:7F:7C:FC:1D:32:FA:72:A4:C0:33:C8:7B:90:01:9A:F2:16:F0:77:5D:64:97:8A:2E:CA:6C:8A:23:0E`
+
+You can inspect and verify the bundled certificate locally before installing it:
+
+```sh
+openssl x509 -in certs/GeoTrustTLSRSACAG1.pem -noout -subject -issuer -dates -fingerprint -sha256
+```
+
+### Installing the Intermediate Certificate
+
+> **Note:** Install this certificate as an **intermediate CA** (do not mark it as a trusted root unless required by your OS tool's store semantics; it chains up to `DigiCert Global Root G2`, which is already trusted by standard OS root stores).
+
+#### macOS
+
+Add the intermediate certificate to your login keychain:
+
+```sh
+security add-certificates -k ~/Library/Keychains/login.keychain-db certs/GeoTrustTLSRSACAG1.der
+```
+
+Or install it system-wide into the System keychain (requires `sudo`):
+
+```sh
+sudo security add-trusted-cert -d -r unspecified -k /Library/Keychains/System.keychain certs/GeoTrustTLSRSACAG1.pem
+```
+
+Alternatively, double-click `certs/GeoTrustTLSRSACAG1.der` or `certs/GeoTrustTLSRSACAG1.pem` to import it via **Keychain Access**.
+
+#### Linux
+
+**Debian / Ubuntu:**
+
+```sh
+sudo cp certs/GeoTrustTLSRSACAG1.pem /usr/local/share/ca-certificates/GeoTrustTLSRSACAG1.crt
+sudo update-ca-certificates
+```
+
+**Fedora / RHEL / CentOS / Rocky / AlmaLinux:**
+
+```sh
+sudo cp certs/GeoTrustTLSRSACAG1.pem /etc/pki/ca-trust/source/anchors/GeoTrustTLSRSACAG1.pem
+sudo update-ca-trust extract
+```
+
+**Arch Linux:**
+
+```sh
+sudo trust anchor --store certs/GeoTrustTLSRSACAG1.pem
+```
+
+#### Windows
+
+In **PowerShell**, install into the **Intermediate Certification Authorities** (`CA`) store for the current user (no admin required) or machine-wide (Administrator):
+
+```powershell
+# Current user Intermediate Certification Authorities store
+Import-Certificate -FilePath .\certs\GeoTrustTLSRSACAG1.der -CertStoreLocation Cert:\CurrentUser\CA
+
+# Machine-wide Intermediate Certification Authorities store (run as Administrator)
+Import-Certificate -FilePath .\certs\GeoTrustTLSRSACAG1.der -CertStoreLocation Cert:\LocalMachine\CA
+```
+
+Or via GUI: open `certs\GeoTrustTLSRSACAG1.der`, click **Install Certificate...**, select **Place all certificates in the following store**, and choose **Intermediate Certification Authorities**.
+
+## Installation
+
+Add `nots` and `tokio` to your `Cargo.toml`:
+
+```toml
+[dependencies]
+nots = "0.2.3"
+tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
+```
+
+Or run:
+
+```sh
+cargo add nots tokio --features tokio/macros,tokio/rt-multi-thread
+```
+
+> **Note:** `nots` uses Rust edition `2024` and requires Rust `1.85` or newer.
+
+## Quick Start
+
+Create a `Client` inside an active Tokio runtime and query endpoints concurrently:
 
 ```rust,no_run
-use nots::Client;
+use nots::{Client, ClientError};
 
-async fn read_market() -> Result<(), Box<dyn std::error::Error>> {
+#[tokio::main]
+async fn main() -> Result<(), ClientError> {
     let client = Client::new().await?;
-    let status = client.market_open().await?;
 
-    println!("Market status: {}", status.is_open);
+    let (status, indices, summary) = tokio::try_join!(
+        client.market_open(),
+        client.nepse_index(),
+        client.market_summary(),
+    )?;
+
+    println!("Market open: {} (as of {})", status.is_open, status.as_of);
+    println!("Indices returned: {}", indices.len());
+    println!("Summary metrics returned: {}", summary.len());
+
     Ok(())
 }
 ```
 
-Clones share the same session and connection pool, so they can be used for independent concurrent requests without creating separate authentication state.
+`Client::clone()` shares the same session lock, authentication gate, cached Wasm module, and HTTPS connection pool, so clones can be passed freely across spawned tasks.
 
-## Downloading data
+## Downloading Data
 
-The download methods create the destination directory when needed and save JSON files there:
+The download helpers create the destination directory when needed and write pretty-printed JSON files named `<business_date>.json`:
 
 ```rust,no_run
-use nots::Client;
+use nots::{Client, ClientError};
 
-async fn download_data() -> Result<(), Box<dyn std::error::Error>> {
+#[tokio::main]
+async fn main() -> Result<(), ClientError> {
     let client = Client::new().await?;
+
     client.download_today_prices("data/prices").await?;
+    client.download_today_prices_date("2026-12-02", "data/prices").await?;
     client.download_today_floorsheet("data/floorsheet").await?;
+
+    // Walks backward day-by-day until 20 consecutive empty dates are encountered.
+    client.download_price_history("data/prices").await?;
+
     Ok(())
 }
 ```
 
-Price files use the business date from returned records (or the local current date when the result is empty). Floorsheet files use the business date from the returned trades; an empty response does not produce a file because it contains no date.
+- **Prices (`download_today_prices`, `download_today_prices_date`):** Uses the `business_date` from the first returned record, or falls back to the current local date when the response is empty.
+- **Floorsheet (`download_today_floorsheet`):** Sorts all fetched trades by `trade_time` and saves under the `business_date` from the first trade. If the response is empty, no file is written because no business date is available.
 
-## Runtime and errors
+## API Overview
 
-`Client::new` and endpoint methods are asynchronous and require a Tokio runtime. Public operations return `ClientError`, which distinguishes transport, authentication, decoding, date, and local file-system failures.
+### Market & Indices
+
+| Method | Return Type | Description |
+| :--- | :--- | :--- |
+| `market_open()` | `MarketOpen` | Current market-open status and timestamp |
+| `nepse_index()` | `IndexSnapshotResponse` | Latest NEPSE index snapshots |
+| `sector_index()` | `SectorIndexResponse` | Current sector index snapshots |
+| `market_summary()` | `MarketSummaryResponse` | Current aggregate market metrics |
+| `sector_summary(business_date)` | `SectorSummaryResponse` | Sector summaries (optional `YYYY-MM-DD` filter) |
+| `market_summary_history()` | `MarketSummaryHistoryResponse` | Historical daily market summaries |
+
+### Rankings
+
+| Method | Return Type | Description |
+| :--- | :--- | :--- |
+| `top_turnover(include_all)` | `TopTurnoverResponse` | Top securities by traded value |
+| `top_volume(include_all)` | `TopVolumeResponse` | Top securities by traded share volume |
+| `top_transaction(include_all)` | `TopTransactionResponse` | Top securities by transaction count |
+| `top_gainers(include_all)` | `TopGainersResponse` | Top price gainers |
+| `top_losers(include_all)` | `TopLosersResponse` | Top price losers |
+
+### Securities & Order Book
+
+| Method | Return Type | Description |
+| :--- | :--- | :--- |
+| `securities(non_delisted, non_promoter)` | `SecurityListResponse` | Listed securities filtered by delisted/promoter status |
+| `security_details(security_id)` | `SecurityDetails` | Descriptive metadata and market statistics for one security |
+| `daily_trade_statistics(security_id)` | `DailyTradeStatsResponse` | Daily trade statistics for one security |
+| `market_depth(alternate_order_book, security_id)` | `MarketDepthResponse` | Bid/ask order book (`marketdepth` or `marketdepth-ol`) |
+
+### Notices & News
+
+| Method | Return Type | Description |
+| :--- | :--- | :--- |
+| `notices()` | `NoticeResponse` | Public exchange website notices |
+| `news_disclosures()` | `NewsResponse` | Exchange messages and company disclosures |
+| `press_releases(page)` | `PressReleaseResponse` | Paginated press releases (zero-based `page`) |
+| `download_press_release_attachment(source, attachment_reference)` | `Option<Vec<u8>>` | Downloads attachments for `"WEB"` or `"NOTS"` sources |
+
+### Daily Prices & Floorsheet
+
+| Method | Return Type | Description |
+| :--- | :--- | :--- |
+| `daily_prices_page(page, size, security_id, business_date)` | `PageResponse<DailyPrice>` | Single page of daily prices with optional filters |
+| `download_today_prices(directory)` | `()` | Fetches all pages for today's prices and saves `<date>.json` |
+| `download_today_prices_date(date, directory)` | `()` | Fetches all pages for `YYYY-MM-DD` and saves `<date>.json` |
+| `download_price_history(directory)` | `()` | Walks backward saving daily price files until 20 empty days |
+| `floorsheet_page(options)` | `FloorsheetResponse` | Single page of floorsheet trades using `FloorsheetOptions` |
+| `download_today_floorsheet(directory)` | `()` | Fetches all pages for today's floorsheet and saves `<date>.json` |
+
+## Error Handling
+
+All public fallible operations return `Result<_, ClientError>`:
+
+| Variant | Meaning |
+| :--- | :--- |
+| `HttpError(reqkit::HttpError)` | HTTPS transport, TLS, timeout, status, or response decoding error |
+| `UserAgentError(ua::AgentError)` | Cross-platform User-Agent generation error |
+| `PersistError(persistx::PersistError)` | Session state load/save error |
+| `Unauthorized` | Authentication or refresh rejected by the server (`401`) |
+| `Wasm(WasmError)` | WebAssembly download, compilation, instantiation, or export invocation error |
+| `EmptyResponseBody` | Server returned HTTP `2xx` with an empty body when JSON was expected |
+| `MissingRefreshToken` | Session refresh attempted without a stored refresh token |
+| `Json(serde_json::Error)` | JSON deserialization or pretty-serialization failure |
+| `Io(std::io::Error)` | Local directory creation or file write error |
+| `Date(jiff::Error)` | Business-date parsing or calendar arithmetic error |
+| `TaskJoin(tokio::task::JoinError)` | Spawned concurrent page-fetch task failed to join |
+
+## Integration Tests
+
+The integration test suite in [`tests/client.rs`](tests/client.rs) makes live HTTPS requests against `nepalstock.com` and writes downloaded JSON snapshots into the local gitignored `data/` directory (not tracked in git or published to crates.io). Make sure the intermediate CA certificate in `certs/` is trusted on your system before running live tests:
+
+```sh
+cargo test --test client
+```
+
+## License
+
+This project is an independent educational and research tool and is not affiliated with NEPSE.
+
+Licensed under either of:
+
+- Apache License, Version 2.0 ([LICENSE-APACHE](LICENSE-APACHE) or http://www.apache.org/licenses/LICENSE-2.0)
+- MIT license ([LICENSE-MIT](LICENSE-MIT) or http://opensource.org/licenses/MIT)
+
+at your option.

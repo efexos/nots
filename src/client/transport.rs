@@ -20,17 +20,24 @@ use crate::ClientError;
 
 /// Values used to construct the headers for a service request.
 pub(crate) struct HeaderOptions<'a> {
+    /// Value for the `Accept` header.
     pub(crate) accept: &'a str,
+    /// Optional relative path appended to `https://{HOST}` for the `Referer` header.
     pub(crate) referer: Option<&'a str>,
+    /// Additional header name/value pairs inserted after the defaults.
     pub(crate) extra_headers: &'a [(String, String)],
 }
 
 /// Parameters for a single request to the service.
 #[derive(Clone)]
 pub(crate) struct RequestOptions<'a> {
+    /// Service-relative request path starting with `/`.
     pub(crate) path: &'a str,
+    /// HTTP method for the request.
     pub(crate) method: Method,
+    /// Optional relative path used for the `Referer` header.
     pub(crate) referer: Option<&'a str>,
+    /// Optional JSON request body string (also adds `Content-Type` and `Origin` headers).
     pub(crate) body: Option<String>,
 }
 

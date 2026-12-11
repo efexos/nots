@@ -13,6 +13,7 @@ use wasm::Wasm;
 
 pub(crate) use wasm::WasmError;
 
+/// Lookup table indexed by `market-open.id` when computing POST verification codes.
 const POST_CODE_SEEDS: [i32; 100] = [
     147, 117, 239, 143, 157, 312, 161, 612, 512, 804, 411, 527, 170, 511, 421, 667, 764, 621, 301,
     106, 133, 793, 411, 511, 312, 423, 344, 346, 653, 758, 342, 222, 236, 811, 711, 611, 122, 447,
@@ -22,9 +23,13 @@ const POST_CODE_SEEDS: [i32; 100] = [
     596, 451, 772, 624, 691,
 ];
 
+/// Inputs for reconstructing either an access token or a refresh token via Wasm.
 struct TokenOptions<'a> {
+    /// Raw scrambled token string returned by the server.
     token: &'a str,
+    /// Five integer salts returned alongside the token.
     salts: [i32; 5],
+    /// Selects the refresh-token salt permutation when `true`.
     is_refresh_token: bool,
 }
 
@@ -337,6 +342,9 @@ impl crate::Client {
     }
 
     /// Computes the verification value required by the data-query POST endpoints.
+    ///
+    /// Combines the current local day of the month, `POST_CODE_SEEDS[verification_seed_index]`,
+    /// and a salt pair from `proof_salts` to match the server's expected payload `id`.
     pub(crate) async fn post_verification_code(&self) -> i32 {
         let day = jiff::ZonedDateTime::now().date().day() as i32;
         let session = self.session.read().await;

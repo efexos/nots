@@ -1,3 +1,10 @@
+// Live integration tests targeting `nepalstock.com`.
+//
+// These tests require active network access and a trusted intermediate CA certificate
+// (`certs/GeoTrustTLSRSACAG1.pem` / `.der`) on platforms that do not fetch missing
+// intermediates automatically. Download tests write JSON output into the local
+// gitignored `data/` directory.
+
 use nots::Client;
 use std::{
     error::Error,

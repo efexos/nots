@@ -1,13 +1,16 @@
 [package]
 name = "nots"
-version = "0.2.2"
+version = "0.2.3"
 edition = "2024"
 rust-version = "1.85"
 license = "MIT OR Apache-2.0"
-description = "An asynchronous client for Nepal Stock Exchange market data and notices."
+description = "Unofficial asynchronous Rust client for NEPSE market data and notices (educational and research use)."
+repository = "https://github.com/efexos/nots"
 documentation = "https://docs.rs/nots"
 readme = "README.md"
 keywords = ["nepse", "market-data", "finance", "async"]
+categories = ["api-bindings", "asynchronous", "finance"]
+exclude = ["/data/"]
 
 [dependencies]
 jiff = "1.1.1"

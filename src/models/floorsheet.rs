@@ -194,6 +194,7 @@ pub enum FloorsheetSort {
 }
 
 impl FloorsheetSort {
+    /// Returns the query-parameter field name expected by the floorsheet API.
     pub(crate) fn as_query_value(self) -> &'static str {
         match self {
             Self::ContractId => "contractId",

@@ -2,6 +2,7 @@
 
 use crate::{Client, ClientError, models::market_depth::MarketDepthResponse};
 
+/// Builds the standard or odd-lot (`marketdepth-ol`) order-book path for `security_id`.
 fn market_depth_path(alternate_order_book: bool, security_id: u64) -> String {
     let endpoint = if alternate_order_book {
         "marketdepth-ol"

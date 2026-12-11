@@ -12,6 +12,7 @@ use jiff::ToSpan;
 use std::{path::Path, time::Duration};
 use tokio::task::JoinSet;
 
+/// Builds the paginated daily-price query path from optional filter parameters.
 fn daily_prices_page_path(
     page: Option<u32>,
     size: Option<u32>,
@@ -37,7 +38,9 @@ fn daily_prices_page_path(
 }
 
 impl Client {
-    /// Fetches one page of daily prices, optionally filtered by security and business date.
+    /// Fetches one page of daily prices, optionally filtered by security and `YYYY-MM-DD` date.
+    ///
+    /// `page` is zero-based when supplied.
     pub async fn daily_prices_page(
         &self,
         page: Option<u32>,
@@ -85,9 +88,10 @@ impl Client {
         Ok(())
     }
 
-    /// Downloads all prices for a specific business date into a date-named JSON file.
+    /// Downloads all prices for a specific `YYYY-MM-DD` business date into a date-named JSON file.
     ///
-    /// The file uses the provided date. If the service returns no prices, the empty result is saved.
+    /// Uses the business date from the first returned record, or falls back to the local
+    /// current date when the response is empty.
     pub async fn download_today_prices_date(
         &self,
         date: &str,

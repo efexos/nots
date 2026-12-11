@@ -6,6 +6,7 @@ use crate::{
     models::news::{NewsResponse, NoticeResponse, PressReleaseResponse},
 };
 
+/// Builds the press-release listing path with an optional zero-based `page` parameter.
 fn press_release_page_path(page: Option<u32>) -> String {
     let page = page.map(|page| page.to_string());
     let query = build_query(&[("page", page.as_deref())]);
@@ -29,7 +30,7 @@ impl Client {
             .await
     }
 
-    /// Returns one page of press releases.
+    /// Returns one page of press releases (using a zero-based `page` index when supplied).
     pub async fn press_releases(
         &self,
         page: Option<u32>,
@@ -38,9 +39,10 @@ impl Client {
             .await
     }
 
-    /// Downloads a press-release attachment from the `WEB` or `NOTS` source.
+    /// Downloads a press-release attachment from the `"WEB"` or `"NOTS"` source.
     ///
-    /// Unsupported source identifiers return `Ok(None)` without issuing a request.
+    /// Pass `"WEB"` with the notice file reference or `"NOTS"` with the encrypted attachment
+    /// identifier. Unsupported source identifiers return `Ok(None)` without issuing a request.
     pub async fn download_press_release_attachment(
         &self,
         source: &str,

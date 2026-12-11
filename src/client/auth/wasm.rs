@@ -1,3 +1,6 @@
+//! WebAssembly module download and Wasmer runtime wrapper for token reconstruction.
+
+/// Errors produced when loading, compiling, instantiating, or invoking the auth Wasm module.
 #[derive(Debug, thiserror::Error)]
 pub enum WasmError {
     /// The authentication module could not be compiled.
@@ -23,12 +26,14 @@ impl From<wasmer::InstantiationError> for WasmError {
     }
 }
 
+/// Thread-affine Wasmer store and instantiated module used inside blocking auth tasks.
 pub(crate) struct Wasm {
     store: wasmer::Store,
     instance: Option<wasmer::Instance>,
 }
 
 impl Wasm {
+    /// Creates an uninitialized Wasmer store.
     pub(crate) fn new() -> Self {
         Self {
             store: wasmer::Store::default(),
@@ -36,6 +41,7 @@ impl Wasm {
         }
     }
 
+    /// Compiles and instantiates the supplied WebAssembly module bytes.
     pub(crate) fn init(&mut self, bytes: &[u8]) -> Result<(), WasmError> {
         let module = wasmer::Module::new(&self.store, bytes)?;
         let instance = wasmer::Instance::new(&mut self.store, &module, &wasmer::imports! {})?;
@@ -44,6 +50,7 @@ impl Wasm {
         Ok(())
     }
 
+    /// Invokes a 5-argument exported function and returns its `i32` result.
     pub(crate) fn call(&mut self, name: &str, args: [i32; 5]) -> Result<i32, WasmError> {
         let instance = self.instance.as_ref().ok_or_else(|| WasmError::Function {
             function: "wasm".to_owned(),
@@ -85,6 +92,7 @@ impl Wasm {
 }
 
 impl crate::Client {
+    /// Returns the cached `css.wasm` module bytes, downloading them once on first use.
     pub(crate) async fn wasm_bytes(&self) -> Result<Vec<u8>, crate::ClientError> {
         let bytes = self
             .wasm_bytes
@@ -93,6 +101,7 @@ impl crate::Client {
         Ok(bytes.clone())
     }
 
+    /// Downloads `/assets/prod/css.wasm` with up to three attempts on transient failures.
     async fn download_wasm_bytes(&self) -> Result<Vec<u8>, crate::ClientError> {
         let mut last_error = None;
 

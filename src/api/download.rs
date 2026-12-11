@@ -4,8 +4,11 @@ use crate::ClientError;
 use std::{future::Future, sync::Arc, time::Duration};
 use tokio::{sync::Mutex, time::Instant};
 
+/// Maximum number of concurrent page requests allowed during paginated downloads.
 pub(super) const MAX_CONCURRENT_PAGE_REQUESTS: usize = 3;
+/// Total attempts (initial try plus retries) before failing a page request.
 const MAX_PAGE_REQUEST_ATTEMPTS: u8 = 6;
+/// Minimum interval between consecutive page request starts across concurrent tasks.
 const PAGE_REQUEST_INTERVAL: Duration = Duration::from_millis(100);
 
 /// Spaces request starts without serializing the requests themselves.
@@ -15,12 +18,14 @@ pub(super) struct PageRequestPacer {
 }
 
 impl PageRequestPacer {
+    /// Creates a pacer ready to schedule the first request immediately.
     pub(super) fn new() -> Self {
         Self {
             next_request_at: Arc::new(Mutex::new(Instant::now())),
         }
     }
 
+    /// Reserves the next request slot and sleeps until its scheduled start time.
     async fn wait_turn(&self) {
         let delay = {
             let mut next_request_at = self.next_request_at.lock().await;
@@ -87,6 +92,7 @@ where
     }
 }
 
+/// Returns `true` for network, protocol, I/O, or timeout failures safe to retry on GET/read-only POSTs.
 fn is_transient_transport_error(error: &ClientError) -> bool {
     matches!(
         error,

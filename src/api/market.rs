@@ -9,6 +9,7 @@ use crate::{
     },
 };
 
+/// Builds a top-ten ranking endpoint path with the `all` query flag.
 fn ranking_path(ranking: &str, include_all: bool) -> String {
     format!(
         "/api/nots/top-ten/{ranking}?all={}",
@@ -16,6 +17,7 @@ fn ranking_path(ranking: &str, include_all: bool) -> String {
     )
 }
 
+/// Builds the sectorwise summary path, optionally filtering by a `YYYY-MM-DD` business date.
 fn sector_summary_path(business_date: Option<&str>) -> String {
     match business_date {
         Some(date) => format!("/api/nots/sectorwise?businessDate={date}"),
@@ -41,6 +43,8 @@ impl Client {
     }
 
     /// Returns the top securities by traded value.
+    ///
+    /// Pass `include_all = true` to request the full ranking rather than the default top-ten slice.
     pub async fn top_turnover(
         &self,
         include_all: bool,
@@ -50,12 +54,16 @@ impl Client {
     }
 
     /// Returns the top securities by traded volume.
+    ///
+    /// Pass `include_all = true` to request the full ranking rather than the default top-ten slice.
     pub async fn top_volume(&self, include_all: bool) -> Result<TopVolumeResponse, ClientError> {
         self.get(&ranking_path("trade", include_all), Some("/"))
             .await
     }
 
     /// Returns the top securities by transaction count.
+    ///
+    /// Pass `include_all = true` to request the full ranking rather than the default top-ten slice.
     pub async fn top_transaction(
         &self,
         include_all: bool,
@@ -65,12 +73,16 @@ impl Client {
     }
 
     /// Returns the market's top price gainers.
+    ///
+    /// Pass `include_all = true` to request the full ranking rather than the default top-ten slice.
     pub async fn top_gainers(&self, include_all: bool) -> Result<TopGainersResponse, ClientError> {
         self.get(&ranking_path("top-gainer", include_all), Some("/"))
             .await
     }
 
     /// Returns the market's top price losers.
+    ///
+    /// Pass `include_all = true` to request the full ranking rather than the default top-ten slice.
     pub async fn top_losers(&self, include_all: bool) -> Result<TopLosersResponse, ClientError> {
         self.get(&ranking_path("top-loser", include_all), Some("/"))
             .await
@@ -81,7 +93,7 @@ impl Client {
         self.get("/api/nots/market-summary/", Some("/")).await
     }
 
-    /// Returns sector summaries, optionally filtered by business date.
+    /// Returns sector summaries, optionally filtered by a `YYYY-MM-DD` `business_date`.
     pub async fn sector_summary(
         &self,
         business_date: Option<&str>,

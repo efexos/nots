@@ -111,6 +111,7 @@ pub enum SortDirection {
 }
 
 impl SortDirection {
+    /// Returns the query-parameter direction string (`"asc"` or `"desc"`).
     pub(crate) fn as_query_value(self) -> &'static str {
         match self {
             Self::Asc => "asc",
