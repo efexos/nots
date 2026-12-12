@@ -199,3 +199,47 @@ async fn view_market_depth() -> Result<(), Box<dyn Error>> {
 
     Ok(())
 }
+
+#[tokio::test]
+async fn index_graph() -> Result<(), Box<dyn Error>> {
+    init_tracing();
+    let client = client_for_download().await?;
+
+    let index_id = 58;
+    tracing::info!(index_id, "fetching index graph");
+    let started = Instant::now();
+    let response = tokio::time::timeout(DOWNLOAD_TIMEOUT, client.index_graph(index_id)).await??;
+
+    tracing::info!(
+        index_id,
+        point_count = response.len(),
+        elapsed_seconds = started.elapsed().as_secs_f64(),
+        "index graph fetched"
+    );
+    tracing::debug!(index_id, ?response, "index graph response");
+
+    Ok(())
+}
+
+#[tokio::test]
+async fn margin_trades_report() -> Result<(), Box<dyn Error>> {
+    init_tracing();
+    let client = client_for_download().await?;
+
+    tracing::info!("fetching margin trades report");
+    let started = Instant::now();
+    let response =
+        tokio::time::timeout(DOWNLOAD_TIMEOUT, client.margin_trades_report(None, None)).await??;
+
+    tracing::info!(
+        row_count = response.page.content.len(),
+        total_elements = response.page.total_elements,
+        total_pages = response.page.total_pages,
+        total_amount_invested = response.total_amount_invested,
+        elapsed_seconds = started.elapsed().as_secs_f64(),
+        "margin trades report fetched"
+    );
+    tracing::debug!(?response, "margin trades report response");
+
+    Ok(())
+}

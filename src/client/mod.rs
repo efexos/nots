@@ -5,6 +5,7 @@ mod error;
 mod session;
 pub(crate) mod transport;
 
+pub use auth::WasmError;
 pub use error::ClientError;
 
 use persistx::Persist;
@@ -48,7 +49,7 @@ impl Client {
         let persist = Persist::<SessionState>::new(PERSISTENCE_NAMESPACE, PERSISTENCE_FILE);
         let mut session = persist.load().await?;
 
-        if session.agent.is_empty() {
+        if session.agent.is_empty() || reqkit::HeaderValue::from_str(&session.agent).is_err() {
             session.agent = build_user_agent(BestEffort)?;
             persist.save(&session).await?;
         }
@@ -60,5 +61,14 @@ impl Client {
             https: HttpClient::new_https(HOST)?,
             persist,
         })
+    }
+}
+
+impl std::fmt::Debug for Client {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Client")
+            .field("host", &HOST)
+            .field("wasm_loaded", &self.wasm_bytes.initialized())
+            .finish()
     }
 }

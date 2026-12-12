@@ -1,6 +1,6 @@
 [package]
 name = "nots"
-version = "0.2.4"
+version = "0.3.0"
 edition = "2024"
 rust-version = "1.85"
 license = "MIT OR Apache-2.0"
@@ -14,12 +14,12 @@ exclude = ["/data/"]
 
 [dependencies]
 jiff = "1.1.1"
-persistx = "0.1.3"
-reqkit = "0.1.4"
+persistx = "0.1.4"
+reqkit = "0.1.5"
 serde = { version = "1.0.230", features = ["derive"] }
 serde_json = "1.0.157"
 thiserror = "2.0.21"
-tokio = { version = "1.54.1", features = ["fs", "rt", "sync", "time"] }
+tokio = { version = "1.54.2", features = ["fs", "rt", "sync", "time"] }
 tracing = "0.1.44"
 ua = "0.1.6"
 
@@ -30,5 +30,5 @@ wasmer = { version = "7.6.0", default-features = false, features = ["v8-default"
 wasmer = "7.6.0"
 
 [dev-dependencies]
-tokio = { version = "1.54.1", features = ["macros", "rt-multi-thread"] }
+tokio = { version = "1.54.2", features = ["macros", "rt-multi-thread"] }
 tracing-subscriber = { version = "0.3.23", features = ["env-filter"] }

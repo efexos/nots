@@ -53,6 +53,8 @@ pub struct FloorsheetResponse {
     pub total_qty: u64,
     /// Paged floorsheet rows and pagination metadata.
     pub floorsheets: PageResponse<FloorsheetTrade>,
+    /// Total number of trades reported by the endpoint.
+    pub total_trades: u64,
 }
 
 impl<'de> Deserialize<'de> for FloorsheetResponse {
@@ -94,6 +96,8 @@ impl<'de> Deserialize<'de> for FloorsheetResponse {
             #[serde(deserialize_with = "deserialize_u64_from_number")]
             total_qty: u64,
             floorsheets: PageResponse<FloorsheetTrade>,
+            #[serde(default)]
+            total_trades: u64,
         }
 
         struct EmptyArray;
@@ -142,11 +146,13 @@ impl<'de> Deserialize<'de> for FloorsheetResponse {
                 total_amount: response.total_amount,
                 total_qty: response.total_qty,
                 floorsheets: response.floorsheets,
+                total_trades: response.total_trades,
             }),
             Response::Empty(_) => Ok(Self {
                 total_amount: 0.0,
                 total_qty: 0,
                 floorsheets: PageResponse::default(),
+                total_trades: 0,
             }),
         }
     }
@@ -205,5 +211,104 @@ impl FloorsheetSort {
             Self::Amount => "amount",
             Self::Symbol => "symbol",
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn floorsheet_response_deserializes_object_and_total_trades() {
+        let json = r#"{
+            "totalAmount": 3109.0,
+            "totalQty": 10.0,
+            "floorsheets": {
+                "content": [{
+                    "contractId": 2026121104007377,
+                    "stockSymbol": "GHL",
+                    "buyerMemberId": "64",
+                    "sellerMemberId": "45",
+                    "contractQuantity": 10,
+                    "contractRate": 310.9,
+                    "contractAmount": 3109.0,
+                    "businessDate": "2026-12-11",
+                    "tradeBookId": 203764285,
+                    "stockId": 2806,
+                    "buyerBrokerName": "SUN SECURITIES PVT LTD",
+                    "sellerBrokerName": "Imperial Securities Company Pvt. Ltd.",
+                    "tradeTime": "2026-12-11T14:59:59.973926",
+                    "securityName": "Ghalemdi Hydro Limited"
+                }],
+                "pageable": {
+                    "sort": {"sorted": true, "unsorted": false, "empty": false},
+                    "pageSize": 20,
+                    "pageNumber": 0,
+                    "offset": 0,
+                    "paged": true,
+                    "unpaged": false
+                },
+                "totalPages": 1,
+                "totalElements": 1,
+                "last": true,
+                "number": 0,
+                "size": 20,
+                "numberOfElements": 1,
+                "sort": {"sorted": true, "unsorted": false, "empty": false},
+                "first": true,
+                "empty": false
+            },
+            "totalTrades": 1
+        }"#;
+
+        let parsed: FloorsheetResponse =
+            serde_json::from_str(json).expect("valid FloorsheetResponse JSON");
+        assert_eq!(parsed.total_amount, 3109.0);
+        assert_eq!(parsed.total_qty, 10);
+        assert_eq!(parsed.total_trades, 1);
+        assert_eq!(parsed.floorsheets.content.len(), 1);
+        assert_eq!(parsed.floorsheets.content[0].stock_symbol, "GHL");
+    }
+
+    #[test]
+    fn floorsheet_response_deserializes_empty_array() {
+        let parsed: FloorsheetResponse =
+            serde_json::from_str("[]").expect("empty array should deserialize");
+        assert_eq!(parsed.total_amount, 0.0);
+        assert_eq!(parsed.total_qty, 0);
+        assert_eq!(parsed.total_trades, 0);
+        assert!(parsed.floorsheets.empty);
+        assert!(parsed.floorsheets.content.is_empty());
+    }
+
+    #[test]
+    fn floorsheet_response_rejects_fractional_total_qty() {
+        let json = r#"{
+            "totalAmount": 100.0,
+            "totalQty": 10.5,
+            "floorsheets": {
+                "content": [],
+                "pageable": {
+                    "sort": {"sorted": false, "unsorted": true, "empty": true},
+                    "pageSize": 20,
+                    "pageNumber": 0,
+                    "offset": 0,
+                    "paged": true,
+                    "unpaged": false
+                },
+                "totalPages": 0,
+                "totalElements": 0,
+                "last": true,
+                "number": 0,
+                "size": 20,
+                "numberOfElements": 0,
+                "sort": {"sorted": false, "unsorted": true, "empty": true},
+                "first": true,
+                "empty": true
+            },
+            "totalTrades": 0
+        }"#;
+
+        assert!(serde_json::from_str::<FloorsheetResponse>(json).is_err());
     }
 }

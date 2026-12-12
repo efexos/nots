@@ -28,9 +28,9 @@ fn security_details_path(security_id: u64) -> String {
     format!("/api/nots/security/{security_id}")
 }
 
-/// Builds the daily trade-statistics endpoint path for `security_id`.
-fn daily_trade_statistics_path(security_id: u64) -> String {
-    format!("/api/nots/securityDailyTradeStat/{security_id}")
+/// Builds the daily trade-statistics endpoint path for an index or sub-index `index_id`.
+fn daily_trade_statistics_path(index_id: u64) -> String {
+    format!("/api/nots/securityDailyTradeStat/{index_id}")
 }
 
 impl Client {
@@ -56,12 +56,12 @@ impl Client {
         .await
     }
 
-    /// Returns daily trade statistics for one security.
+    /// Returns daily trade statistics for securities belonging to the given index or sub-index `index_id` (from [`Client::nepse_index`] or [`Client::sector_index`]).
     pub async fn daily_trade_statistics(
         &self,
-        security_id: u64,
+        index_id: u64,
     ) -> Result<DailyTradeStatsResponse, ClientError> {
-        self.get(&daily_trade_statistics_path(security_id), Some("/"))
+        self.get(&daily_trade_statistics_path(index_id), Some("/"))
             .await
     }
 }

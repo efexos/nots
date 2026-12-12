@@ -11,7 +11,7 @@ use serde::{Deserialize, Serialize};
 /// The endpoint reports `is_open` as a string, so the model intentionally preserves that
 /// representation rather than converting it to a boolean. `as_of` is also retained as a
 /// string because its exact formatting is controlled by the service.
-#[derive(Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct MarketOpen {
     /// Service-provided market status.
@@ -84,6 +84,33 @@ pub struct SectorIndex {
 
 /// Collection of sector index values returned by the sector endpoint.
 pub type SectorIndexResponse = Vec<SectorIndex>;
+
+/// One intraday `(timestamp, value)` data point on a main index or sub-index graph.
+///
+/// Serializes and deserializes directly as the exchange's `[timestamp, value]` JSON pair,
+/// where the first element is a Unix timestamp in seconds and the second is the index value.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct IndexGraphPoint(
+    /// Unix timestamp in seconds.
+    pub i64,
+    /// Index value reported at this timestamp.
+    pub f64,
+);
+
+impl IndexGraphPoint {
+    /// Returns the Unix timestamp in seconds for this data point.
+    pub fn timestamp(self) -> i64 {
+        self.0
+    }
+
+    /// Returns the index value for this data point.
+    pub fn value(self) -> f64 {
+        self.1
+    }
+}
+
+/// Intraday graph data points returned for an index or sub-index.
+pub type IndexGraphResponse = Vec<IndexGraphPoint>;
 
 /// One security in the market's top-turnover ranking.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -216,3 +243,28 @@ pub struct MarketSummaryHistory {
 
 /// Historical aggregate market summaries.
 pub type MarketSummaryHistoryResponse = Vec<MarketSummaryHistory>;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn market_open_deserializes() {
+        let json = r#"{"isOpen":"CLOSE","asOf":"2026-12-11T15:00:00","id":80}"#;
+        let parsed: MarketOpen = serde_json::from_str(json).expect("valid MarketOpen JSON");
+        assert_eq!(parsed.is_open, "CLOSE");
+        assert_eq!(parsed.as_of, "2026-12-11T15:00:00");
+        assert_eq!(parsed.id, 80);
+    }
+
+    #[test]
+    fn index_graph_point_round_trips() {
+        let json = "[[1796965500,2595.78],[1796966100,2596.53]]";
+        let points: IndexGraphResponse =
+            serde_json::from_str(json).expect("valid IndexGraphResponse JSON");
+        assert_eq!(points.len(), 2);
+        assert_eq!(points[0].timestamp(), 1796965500);
+        assert_eq!(points[0].value(), 2595.78);
+        assert_eq!(serde_json::to_string(&points).expect("serialize"), json);
+    }
+}

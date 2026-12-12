@@ -38,4 +38,7 @@ pub enum ClientError {
     /// A spawned concurrent page request failed to join.
     #[error(transparent)]
     TaskJoin(#[from] tokio::task::JoinError),
+    /// The server's market status ID was outside the supported verification seed table.
+    #[error("invalid verification seed index: {0}")]
+    InvalidVerificationSeed(i64),
 }

@@ -2,6 +2,7 @@
 
 mod download;
 mod floorsheet;
+mod margin;
 mod market;
 mod market_depth;
 mod news;
@@ -24,4 +25,21 @@ pub(crate) fn build_query(params: &[(&str, Option<&str>)]) -> String {
     }
 
     query
+}
+
+#[cfg(test)]
+mod tests {
+    use super::build_query;
+
+    #[test]
+    fn build_query_preserves_order_and_skips_none() {
+        let query = build_query(&[
+            ("page", Some("0")),
+            ("size", None),
+            ("securityId", Some("58")),
+            ("businessDate", None),
+        ]);
+        assert_eq!(query, "page=0&securityId=58");
+        assert_eq!(build_query(&[("a", None), ("b", None)]), "");
+    }
 }

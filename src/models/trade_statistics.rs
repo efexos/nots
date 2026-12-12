@@ -26,5 +26,5 @@ pub struct DailyTradeStat {
     pub close_price: f64,
 }
 
-/// Statistics returned for the requested security or securities.
+/// Daily trade statistics for securities belonging to the requested index or sub-index.
 pub type DailyTradeStatsResponse = Vec<DailyTradeStat>;

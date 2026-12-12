@@ -35,7 +35,9 @@ impl PageRequestPacer {
             scheduled.saturating_duration_since(now)
         };
 
-        tokio::time::sleep(delay).await;
+        if !delay.is_zero() {
+            tokio::time::sleep(delay).await;
+        }
     }
 }
 

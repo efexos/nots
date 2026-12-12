@@ -17,6 +17,7 @@ use serde::de::DeserializeOwned;
 use serde_json::{Value, from_slice};
 
 use crate::ClientError;
+pub(crate) use crate::client::auth::PostVerificationMode;
 
 /// Values used to construct the headers for a service request.
 pub(crate) struct HeaderOptions<'a> {
@@ -47,23 +48,25 @@ impl crate::Client {
         let agent = self.session.read().await.agent.clone();
         let mut headers = HeaderMap::new();
 
-        headers.insert(ACCEPT, options.accept.parse().unwrap());
-        headers.insert(ACCEPT_ENCODING, "gzip".parse().unwrap());
+        if let Ok(accept) = HeaderValue::from_str(options.accept) {
+            headers.insert(ACCEPT, accept);
+        }
+        headers.insert(ACCEPT_ENCODING, HeaderValue::from_static("gzip"));
         headers.insert(
             ACCEPT_LANGUAGE,
-            "en-GB,en-US;q=0.9,en;q=0.8".parse().unwrap(),
+            HeaderValue::from_static("en-GB,en-US;q=0.9,en;q=0.8"),
         );
-        headers.insert(HOST, crate::client::HOST.parse().unwrap());
-        headers.insert(
-            REFERER,
-            match options.referer {
-                Some(r) => format!("https://{}{}", crate::client::HOST, r),
-                None => format!("https://{}/", crate::client::HOST),
-            }
-            .parse()
-            .unwrap(),
-        );
-        headers.insert(USER_AGENT, agent.parse().unwrap());
+        headers.insert(HOST, HeaderValue::from_static(crate::client::HOST));
+        let referer = match options.referer {
+            Some(r) => format!("https://{}{}", crate::client::HOST, r),
+            None => format!("https://{}/", crate::client::HOST),
+        };
+        if let Ok(referer) = HeaderValue::from_str(&referer) {
+            headers.insert(REFERER, referer);
+        }
+        if let Ok(agent) = HeaderValue::from_str(&agent) {
+            headers.insert(USER_AGENT, agent);
+        }
 
         for (k, v) in options.extra_headers {
             if let (Ok(name), Ok(val)) = (k.parse::<HeaderName>(), v.parse::<HeaderValue>()) {
@@ -113,12 +116,13 @@ impl crate::Client {
 
         let body = match &options.body {
             Some(body) => {
-                headers.insert(CONTENT_TYPE, "application/json".parse().unwrap());
-                headers.insert(CONTENT_LENGTH, body.len().to_string().parse().unwrap());
-                headers.insert(
-                    ORIGIN,
-                    format!("https://{}", crate::client::HOST).parse().unwrap(),
-                );
+                headers.insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
+                headers.insert(CONTENT_LENGTH, HeaderValue::from(body.len()));
+                if let Ok(origin) =
+                    HeaderValue::from_str(&format!("https://{}", crate::client::HOST))
+                {
+                    headers.insert(ORIGIN, origin);
+                }
                 reqkit::Bytes::from(body.clone())
             }
             None => reqkit::Bytes::new(),
@@ -174,17 +178,33 @@ impl crate::Client {
         })
     }
 
+    /// Populates a fresh `{"id": <verification_code>}` body when `verification` is `Some`.
+    async fn resolve_request_options<'a>(
+        &self,
+        options: &RequestOptions<'a>,
+        verification: Option<PostVerificationMode>,
+    ) -> Result<RequestOptions<'a>, ClientError> {
+        let mut resolved = options.clone();
+        if let Some(mode) = verification {
+            let verification_code = self.post_verification_code(mode).await?;
+            resolved.body = Some(serde_json::json!({ "id": verification_code }).to_string());
+        }
+        Ok(resolved)
+    }
+
     /// Sends an authenticated request and coordinates refresh when credentials are rejected.
     async fn request_response(
         &self,
         options: RequestOptions<'_>,
         decode_body: bool,
+        verification: Option<PostVerificationMode>,
     ) -> Result<(u16, HeaderMap, reqkit::Bytes), ClientError> {
         self.ensure_authenticated().await?;
         let access_token = self.session.read().await.access_token.clone();
+        let attempt_options = self.resolve_request_options(&options, verification).await?;
 
         match self
-            .send_with_token(options.clone(), &access_token, decode_body)
+            .send_with_token(attempt_options, &access_token, decode_body)
             .await
         {
             Ok(response) => Ok(response),
@@ -197,8 +217,10 @@ impl crate::Client {
                 // A request that started with an expired token may finish after another
                 // request has already refreshed it. Retry once with the newer token first.
                 if current_token != access_token {
+                    let retry_options =
+                        self.resolve_request_options(&options, verification).await?;
                     match self
-                        .send_with_token(options.clone(), &current_token, decode_body)
+                        .send_with_token(retry_options, &current_token, decode_body)
                         .await
                     {
                         Ok(response) => return Ok(response),
@@ -208,28 +230,35 @@ impl crate::Client {
                 }
 
                 match self.refresh(options.referer).await {
-                    Ok(()) => match self
-                        .send_with_token(
-                            options.clone(),
-                            &self.session.read().await.access_token.clone(),
-                            decode_body,
-                        )
-                        .await
-                    {
-                        Ok(response) => Ok(response),
-                        Err(ClientError::Unauthorized) => {
-                            self.clear_tokens().await;
-                            self.authenticate().await?;
-                            let token = self.session.read().await.access_token.clone();
-                            self.send_with_token(options, &token, decode_body).await
+                    Ok(()) => {
+                        let token = self.session.read().await.access_token.clone();
+                        let retry_options =
+                            self.resolve_request_options(&options, verification).await?;
+                        match self
+                            .send_with_token(retry_options, &token, decode_body)
+                            .await
+                        {
+                            Ok(response) => Ok(response),
+                            Err(ClientError::Unauthorized) => {
+                                self.clear_tokens().await;
+                                self.authenticate().await?;
+                                let token = self.session.read().await.access_token.clone();
+                                let retry_options =
+                                    self.resolve_request_options(&options, verification).await?;
+                                self.send_with_token(retry_options, &token, decode_body)
+                                    .await
+                            }
+                            Err(error) => Err(error),
                         }
-                        Err(error) => Err(error),
-                    },
+                    }
                     Err(_) => {
                         self.clear_tokens().await;
                         self.authenticate().await?;
                         let token = self.session.read().await.access_token.clone();
-                        self.send_with_token(options, &token, decode_body).await
+                        let retry_options =
+                            self.resolve_request_options(&options, verification).await?;
+                        self.send_with_token(retry_options, &token, decode_body)
+                            .await
                     }
                 }
             }
@@ -238,8 +267,12 @@ impl crate::Client {
     }
 
     /// Sends a JSON request and returns the decoded value.
-    async fn request(&self, options: RequestOptions<'_>) -> Result<Value, ClientError> {
-        let (status, headers, body) = self.request_response(options, true).await?;
+    async fn request(
+        &self,
+        options: RequestOptions<'_>,
+        verification: Option<PostVerificationMode>,
+    ) -> Result<Value, ClientError> {
+        let (status, headers, body) = self.request_response(options, true, verification).await?;
         Self::decode_json_response(status, &headers, &body)
     }
 
@@ -264,32 +297,38 @@ impl crate::Client {
         referer: Option<&str>,
     ) -> Result<T, ClientError> {
         let v = self
-            .request(RequestOptions {
-                method: Method::GET,
-                path,
-                body: None,
-                referer,
-            })
+            .request(
+                RequestOptions {
+                    method: Method::GET,
+                    path,
+                    body: None,
+                    referer,
+                },
+                None,
+            )
             .await?;
         Ok(serde_json::from_value(v)?)
     }
 
-    /// Sends a JSON POST request and deserializes the response.
+    /// Sends a JSON POST request carrying a fresh verification `{"id": ...}` body and deserializes the response.
     ///
     /// Callers should restrict paths to known read-only data endpoints.
-    pub(crate) async fn post<T: DeserializeOwned>(
+    pub(crate) async fn post_verified<T: DeserializeOwned>(
         &self,
         path: &str,
-        body: &Value,
         referer: Option<&str>,
+        mode: PostVerificationMode,
     ) -> Result<T, ClientError> {
         let value = self
-            .request(RequestOptions {
-                method: Method::POST,
-                path,
-                body: Some(body.to_string()),
-                referer,
-            })
+            .request(
+                RequestOptions {
+                    method: Method::POST,
+                    path,
+                    body: None,
+                    referer,
+                },
+                Some(mode),
+            )
             .await?;
         Ok(serde_json::from_value(value)?)
     }
@@ -309,6 +348,7 @@ impl crate::Client {
                     referer,
                 },
                 false,
+                None,
             )
             .await?;
         Ok(body.to_vec())

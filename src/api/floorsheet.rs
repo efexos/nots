@@ -6,6 +6,7 @@ use crate::{
         build_query,
         download::{MAX_CONCURRENT_PAGE_REQUESTS, PageRequestPacer, retry_page_request},
     },
+    client::transport::PostVerificationMode,
     models::{
         floorsheet::{FloorsheetOptions, FloorsheetResponse, FloorsheetSort},
         pagination::SortDirection,
@@ -43,13 +44,10 @@ impl Client {
         &self,
         options: FloorsheetOptions,
     ) -> Result<FloorsheetResponse, ClientError> {
-        let verification_code = self.post_verification_code().await;
-        self.post(
+        self.post_verified(
             &floorsheet_page_path(options),
-            &serde_json::json!({
-                "id": verification_code
-            }),
-            Some("/floorsheet"),
+            Some("/floor-sheet"),
+            PostVerificationMode::Standard,
         )
         .await
     }
@@ -129,7 +127,11 @@ impl Client {
             return Ok(());
         };
 
-        floorsheets.sort_by(|left, right| left.trade_time.cmp(&right.trade_time));
+        floorsheets.sort_by(|left, right| {
+            left.trade_time
+                .cmp(&right.trade_time)
+                .then_with(|| left.contract_id.cmp(&right.contract_id))
+        });
 
         let directory = directory.as_ref();
         tokio::fs::create_dir_all(directory).await?;

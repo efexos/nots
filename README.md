@@ -14,7 +14,7 @@ An unofficial asynchronous Rust client for querying Nepal Stock Exchange (NEPSE)
 
 ## Features
 
-- **Typed asynchronous API** across market status, indices, rankings, market/sector summaries, securities, order-book depth, notices, disclosures, press releases, daily prices, and floorsheets.
+- **Typed asynchronous API** across market status, indices, index graphs, rankings, market/sector summaries, margin trading reports, securities, order-book depth, notices, disclosures, press releases, daily prices, and floorsheets.
 - **Shared session state across `Client` clones** (`Arc`-backed `RwLock` session state, `Mutex` single-flight authentication gate, `OnceCell`-cached WebAssembly module, and pooled HTTPS transport via `reqkit`).
 - **Persistent session & User-Agent state** stored locally via `persistx` (`<config_dir>/nots/client_state.postcard`), with automatic `401` token refresh and fallback re-authentication.
 - **Bounded concurrent pagination** for daily-price and floorsheet downloads (up to 3 concurrent in-flight page requests, 100 ms start pacing, and up to 6 attempts with exponential backoff on transient transport failures).
@@ -104,7 +104,7 @@ Add `nots` and `tokio` to your `Cargo.toml`:
 
 ```toml
 [dependencies]
-nots = "0.2.4"
+nots = "0.3.0"
 tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
 ```
 
@@ -165,7 +165,7 @@ async fn main() -> Result<(), ClientError> {
 }
 ```
 
-- **Prices (`download_today_prices`, `download_today_prices_date`):** Uses the `business_date` from the first returned record, or falls back to the current local date when the response is empty.
+- **Prices (`download_today_prices`, `download_today_prices_date`):** Uses the `business_date` from the first returned record, or falls back to the current local date (`download_today_prices`) or requested `date` (`download_today_prices_date`) when the response is empty.
 - **Floorsheet (`download_today_floorsheet`):** Sorts all fetched trades by `trade_time` and saves under the `business_date` from the first trade. If the response is empty, no file is written because no business date is available.
 
 ## API Overview
@@ -177,6 +177,7 @@ async fn main() -> Result<(), ClientError> {
 | `market_open()` | `MarketOpen` | Current market-open status and timestamp |
 | `nepse_index()` | `IndexSnapshotResponse` | Latest NEPSE index snapshots |
 | `sector_index()` | `SectorIndexResponse` | Current sector index snapshots |
+| `index_graph(index_id)` | `IndexGraphResponse` | Intraday graph points for a main index or sub-index |
 | `market_summary()` | `MarketSummaryResponse` | Current aggregate market metrics |
 | `sector_summary(business_date)` | `SectorSummaryResponse` | Sector summaries (optional `YYYY-MM-DD` filter) |
 | `market_summary_history()` | `MarketSummaryHistoryResponse` | Historical daily market summaries |
@@ -197,7 +198,7 @@ async fn main() -> Result<(), ClientError> {
 | :--- | :--- | :--- |
 | `securities(non_delisted, non_promoter)` | `SecurityListResponse` | Listed securities filtered by delisted/promoter status |
 | `security_details(security_id)` | `SecurityDetails` | Descriptive metadata and market statistics for one security |
-| `daily_trade_statistics(security_id)` | `DailyTradeStatsResponse` | Daily trade statistics for one security |
+| `daily_trade_statistics(index_id)` | `DailyTradeStatsResponse` | Daily trade statistics for securities in an index or sub-index |
 | `market_depth(alternate_order_book, security_id)` | `MarketDepthResponse` | Bid/ask order book (`marketdepth` or `marketdepth-ol`) |
 
 ### Notices & News
@@ -220,6 +221,12 @@ async fn main() -> Result<(), ClientError> {
 | `floorsheet_page(options)` | `FloorsheetResponse` | Single page of floorsheet trades using `FloorsheetOptions` |
 | `download_today_floorsheet(directory)` | `()` | Fetches all pages for today's floorsheet and saves `<date>.json` |
 
+### Margin Trading
+
+| Method | Return Type | Description |
+| :--- | :--- | :--- |
+| `margin_trades_report(page, size)` | `MarginTradesReportResponse` | Paginated margin trades report with aggregate amount invested |
+
 ## Error Handling
 
 All public fallible operations return `Result<_, ClientError>`:
@@ -237,6 +244,7 @@ All public fallible operations return `Result<_, ClientError>`:
 | `Io(std::io::Error)` | Local directory creation or file write error |
 | `Date(jiff::Error)` | Business-date parsing or calendar arithmetic error |
 | `TaskJoin(tokio::task::JoinError)` | Spawned concurrent page-fetch task failed to join |
+| `InvalidVerificationSeed(i64)` | Server's market status ID was outside the supported verification seed table |
 
 ## Integration Tests
 

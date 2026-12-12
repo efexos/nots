@@ -4,6 +4,8 @@
 pub mod auth;
 /// Floorsheet records and query options.
 pub mod floorsheet;
+/// Margin trading report response models.
+pub mod margin;
 /// Market status, summary, and ranking response models.
 pub mod market;
 /// Market-depth response models.

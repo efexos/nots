@@ -6,6 +6,7 @@ use crate::{
         build_query,
         download::{MAX_CONCURRENT_PAGE_REQUESTS, PageRequestPacer, retry_page_request},
     },
+    client::transport::PostVerificationMode,
     models::{pagination::PageResponse, prices::DailyPrice},
 };
 use jiff::ToSpan;
@@ -48,14 +49,11 @@ impl Client {
         security_id: Option<u64>,
         business_date: Option<&str>,
     ) -> Result<PageResponse<DailyPrice>, ClientError> {
-        let verification_code = self.post_verification_code().await;
         let response: serde_json::Value = self
-            .post(
+            .post_verified(
                 &daily_prices_page_path(page, size, security_id, business_date),
-                &serde_json::json!({
-                    "id": verification_code
-                }),
                 Some("/today-price"),
+                PostVerificationMode::Standard,
             )
             .await?;
 
@@ -90,8 +88,8 @@ impl Client {
 
     /// Downloads all prices for a specific `YYYY-MM-DD` business date into a date-named JSON file.
     ///
-    /// Uses the business date from the first returned record, or falls back to the local
-    /// current date when the response is empty.
+    /// Uses the business date from the first returned record, or falls back to the requested
+    /// `date` when the response is empty.
     pub async fn download_today_prices_date(
         &self,
         date: &str,
@@ -101,8 +99,8 @@ impl Client {
 
         let date = prices
             .first()
-            .map(|price| price.business_date.clone())
-            .unwrap_or_else(|| jiff::ZonedDateTime::now().date().to_string());
+            .map(|price| price.business_date.as_str())
+            .unwrap_or(date);
         let directory = directory.as_ref();
         tokio::fs::create_dir_all(directory).await?;
         let file_path = directory.join(format!("{date}.json"));

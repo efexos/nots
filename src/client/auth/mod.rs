@@ -11,7 +11,16 @@ mod wasm;
 use crate::models::auth;
 use wasm::Wasm;
 
-pub(crate) use wasm::WasmError;
+pub use wasm::WasmError;
+
+/// Selects the salt-index branch used when computing POST body verification codes.
+#[derive(Clone, Copy)]
+pub(crate) enum PostVerificationMode {
+    /// Standard data POSTs (`today-price`, `floorsheet`): `code % 10 < 5 ? 1 : 3`.
+    Standard,
+    /// Graph data POSTs (`/api/nots/graph/index/{id}`): `code % 10 < 5 ? 3 : 1`.
+    Graph,
+}
 
 /// Lookup table indexed by `market-open.id` when computing POST verification codes.
 const POST_CODE_SEEDS: [i32; 100] = [
@@ -31,6 +40,47 @@ struct TokenOptions<'a> {
     salts: [i32; 5],
     /// Selects the refresh-token salt permutation when `true`.
     is_refresh_token: bool,
+}
+
+/// Validates a Wasm export index is non-negative before converting to `usize`.
+fn wasm_index(name: &str, value: i32) -> Result<usize, WasmError> {
+    usize::try_from(value).map_err(|_| WasmError::Function {
+        function: name.to_owned(),
+        message: format!("returned negative index: {value}"),
+    })
+}
+
+/// Computes a POST body verification `id` from the seed index, day of month, and proof salts.
+fn compute_post_verification_code(
+    seed_index: usize,
+    day: i32,
+    proof_salts: [i32; 5],
+    mode: PostVerificationMode,
+) -> Result<i32, crate::ClientError> {
+    let seed =
+        *POST_CODE_SEEDS
+            .get(seed_index)
+            .ok_or(crate::ClientError::InvalidVerificationSeed(
+                seed_index as i64,
+            ))?;
+    let code = seed + seed_index as i32 + 2 * day;
+    let index = match mode {
+        PostVerificationMode::Standard => {
+            if code % 10 < 5 {
+                1
+            } else {
+                3
+            }
+        }
+        PostVerificationMode::Graph => {
+            if code % 10 < 5 {
+                3
+            } else {
+                1
+            }
+        }
+    };
+    Ok(code + proof_salts[index] * day - proof_salts[index - 1])
 }
 
 impl crate::Client {
@@ -180,11 +230,11 @@ impl crate::Client {
             )
         };
 
-        let cdx = wasm.call("cdx", cdx_args)? as usize;
-        let rdx = wasm.call("rdx", rdx_args)? as usize;
-        let bdx = wasm.call("bdx", bdx_args)? as usize;
-        let ndx = wasm.call("ndx", ndx_args)? as usize;
-        let mdx = wasm.call("mdx", mdx_args)? as usize;
+        let cdx = wasm_index("cdx", wasm.call("cdx", cdx_args)?)?;
+        let rdx = wasm_index("rdx", wasm.call("rdx", rdx_args)?)?;
+        let bdx = wasm_index("bdx", wasm.call("bdx", bdx_args)?)?;
+        let ndx = wasm_index("ndx", wasm.call("ndx", ndx_args)?)?;
+        let mdx = wasm_index("mdx", wasm.call("mdx", mdx_args)?)?;
 
         let chars: Vec<char> = options.token.chars().collect();
         let mut result = String::new();
@@ -192,19 +242,35 @@ impl crate::Client {
         for &ch in chars.iter().take(cdx.min(chars.len())) {
             result.push(ch);
         }
-        for &ch in chars.iter().take(rdx.min(chars.len())).skip(cdx + 1) {
+        for &ch in chars
+            .iter()
+            .take(rdx.min(chars.len()))
+            .skip(cdx.saturating_add(1))
+        {
             result.push(ch);
         }
-        for &ch in chars.iter().take(bdx.min(chars.len())).skip(rdx + 1) {
+        for &ch in chars
+            .iter()
+            .take(bdx.min(chars.len()))
+            .skip(rdx.saturating_add(1))
+        {
             result.push(ch);
         }
-        for &ch in chars.iter().take(ndx.min(chars.len())).skip(bdx + 1) {
+        for &ch in chars
+            .iter()
+            .take(ndx.min(chars.len()))
+            .skip(bdx.saturating_add(1))
+        {
             result.push(ch);
         }
-        for &ch in chars.iter().take(mdx.min(chars.len())).skip(ndx + 1) {
+        for &ch in chars
+            .iter()
+            .take(mdx.min(chars.len()))
+            .skip(ndx.saturating_add(1))
+        {
             result.push(ch);
         }
-        for &ch in chars.iter().skip(mdx + 1) {
+        for &ch in chars.iter().skip(mdx.saturating_add(1)) {
             result.push(ch);
         }
 
@@ -304,9 +370,13 @@ impl crate::Client {
             .await?;
 
         let market: crate::models::market::MarketOpen = serde_json::from_value(v)?;
+        let seed_index = usize::try_from(market.id)
+            .ok()
+            .filter(|&idx| idx < POST_CODE_SEEDS.len())
+            .ok_or(crate::ClientError::InvalidVerificationSeed(market.id))?;
         let state = {
             let mut state = self.session.write().await;
-            state.verification_seed_index = market.id as usize;
+            state.verification_seed_index = seed_index;
             state.clone()
         };
         self.persist.save(&state).await?;
@@ -345,13 +415,18 @@ impl crate::Client {
     ///
     /// Combines the current local day of the month, `POST_CODE_SEEDS[verification_seed_index]`,
     /// and a salt pair from `proof_salts` to match the server's expected payload `id`.
-    pub(crate) async fn post_verification_code(&self) -> i32 {
+    pub(crate) async fn post_verification_code(
+        &self,
+        mode: PostVerificationMode,
+    ) -> Result<i32, crate::ClientError> {
         let day = jiff::ZonedDateTime::now().date().day() as i32;
         let session = self.session.read().await;
-        let seed_index = session.verification_seed_index;
-        let code = POST_CODE_SEEDS[seed_index] + seed_index as i32 + 2 * day;
-        let index = if code % 10 < 5 { 1 } else { 3 };
-        code + session.proof_salts[index] * day - session.proof_salts[index - 1]
+        compute_post_verification_code(
+            session.verification_seed_index,
+            day,
+            session.proof_salts,
+            mode,
+        )
     }
 
     /// Ensures the client has an access token, running initial authentication once when needed.
@@ -370,5 +445,47 @@ impl crate::Client {
         }
 
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn post_verification_code_branches_standard_and_graph() {
+        // seed_index = 0 -> POST_CODE_SEEDS[0] = 147, day = 1 -> code = 149 (149 % 10 = 9 >= 5)
+        // Standard: index = 3, Graph: index = 1
+        let salts = [10, 25, 30, 70, 50];
+        let standard = compute_post_verification_code(0, 1, salts, PostVerificationMode::Standard)
+            .expect("valid seed");
+        let graph = compute_post_verification_code(0, 1, salts, PostVerificationMode::Graph)
+            .expect("valid seed");
+        assert_eq!(standard, 149 + 70 - 30);
+        assert_eq!(graph, 149 + 25 - 10);
+
+        // seed_index = 1 -> POST_CODE_SEEDS[1] = 117, day = 1 -> code = 120 (120 % 10 = 0 < 5)
+        let standard_lt5 =
+            compute_post_verification_code(1, 1, salts, PostVerificationMode::Standard)
+                .expect("valid seed");
+        let graph_lt5 = compute_post_verification_code(1, 1, salts, PostVerificationMode::Graph)
+            .expect("valid seed");
+        assert_eq!(standard_lt5, 120 + 25 - 10);
+        assert_eq!(graph_lt5, 120 + 70 - 30);
+    }
+
+    #[test]
+    fn post_verification_code_rejects_out_of_range_seed() {
+        let err = compute_post_verification_code(
+            POST_CODE_SEEDS.len(),
+            1,
+            [1, 2, 3, 4, 5],
+            PostVerificationMode::Standard,
+        )
+        .expect_err("out-of-range seed should error");
+        assert!(matches!(
+            err,
+            crate::ClientError::InvalidVerificationSeed(_)
+        ));
     }
 }

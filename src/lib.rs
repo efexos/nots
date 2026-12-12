@@ -1,9 +1,9 @@
 //! Unofficial asynchronous Rust client for Nepal Stock Exchange (NEPSE) market data and notices.
 //!
-//! The public surface consists of [`Client`], its typed endpoint methods, [`ClientError`], and
-//! the response types in [`models`]. [`Client`] clones share authentication state, the cached
-//! WebAssembly module, and the underlying HTTPS connection pool, allowing concurrent requests
-//! without repeating initial authentication.
+//! The public surface consists of [`Client`], its typed endpoint methods, [`ClientError`],
+//! [`WasmError`], and the response types in [`models`]. [`Client`] clones share authentication
+//! state, the cached WebAssembly module, and the underlying HTTPS connection pool, allowing
+//! concurrent requests without repeating initial authentication.
 //!
 //! # Disclaimer
 //!
@@ -39,4 +39,4 @@ mod client;
 /// Typed request and response models used by the exchange API.
 pub mod models;
 
-pub use client::{Client, ClientError};
+pub use client::{Client, ClientError, WasmError};

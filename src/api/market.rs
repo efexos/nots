@@ -2,10 +2,11 @@
 
 use crate::{
     Client, ClientError,
+    client::transport::PostVerificationMode,
     models::market::{
-        IndexSnapshotResponse, MarketOpen, MarketSummaryHistoryResponse, MarketSummaryResponse,
-        SectorIndexResponse, SectorSummaryResponse, TopGainersResponse, TopLosersResponse,
-        TopTransactionResponse, TopTurnoverResponse, TopVolumeResponse,
+        IndexGraphResponse, IndexSnapshotResponse, MarketOpen, MarketSummaryHistoryResponse,
+        MarketSummaryResponse, SectorIndexResponse, SectorSummaryResponse, TopGainersResponse,
+        TopLosersResponse, TopTransactionResponse, TopTurnoverResponse, TopVolumeResponse,
     },
 };
 
@@ -25,6 +26,11 @@ fn sector_summary_path(business_date: Option<&str>) -> String {
     }
 }
 
+/// Builds the index graph endpoint path for an index or sub-index `index_id`.
+fn index_graph_path(index_id: u64) -> String {
+    format!("/api/nots/graph/index/{index_id}")
+}
+
 impl Client {
     /// Returns the current market-open status.
     pub async fn market_open(&self) -> Result<MarketOpen, ClientError> {
@@ -40,6 +46,17 @@ impl Client {
     /// Returns the current sector indices.
     pub async fn sector_index(&self) -> Result<SectorIndexResponse, ClientError> {
         self.get("/api/nots", Some("/")).await
+    }
+
+    /// Returns intraday graph data points for a main index or sub-index `index_id`
+    /// (from [`Client::nepse_index`] or [`Client::sector_index`]).
+    pub async fn index_graph(&self, index_id: u64) -> Result<IndexGraphResponse, ClientError> {
+        self.post_verified(
+            &index_graph_path(index_id),
+            Some("/"),
+            PostVerificationMode::Graph,
+        )
+        .await
     }
 
     /// Returns the top securities by traded value.
