@@ -104,7 +104,7 @@ Add `nots` and `tokio` to your `Cargo.toml`:
 
 ```toml
 [dependencies]
-nots = "0.3.0"
+nots = "0.4.0"
 tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
 ```
 
@@ -157,9 +157,12 @@ async fn main() -> Result<(), ClientError> {
     client.download_today_prices("data/prices").await?;
     client.download_today_prices_date("2026-12-02", "data/prices").await?;
     client.download_today_floorsheet("data/floorsheet").await?;
+    client.download_today_margin_trades("data/margin_trades").await?;
+    client.download_margin_trades_date("2026-12-08", "data/margin_trades").await?;
 
-    // Walks backward day-by-day until 20 consecutive empty dates are encountered.
+    // Walk backward day-by-day until 20 consecutive empty dates are encountered.
     client.download_price_history("data/prices").await?;
+    client.download_margin_trades_history("data/margin_trades").await?;
 
     Ok(())
 }
@@ -167,6 +170,7 @@ async fn main() -> Result<(), ClientError> {
 
 - **Prices (`download_today_prices`, `download_today_prices_date`):** Uses the `business_date` from the first returned record, or falls back to the current local date (`download_today_prices`) or requested `date` (`download_today_prices_date`) when the response is empty.
 - **Floorsheet (`download_today_floorsheet`):** Sorts all fetched trades by `trade_time` and saves under the `business_date` from the first trade. If the response is empty, no file is written because no business date is available.
+- **Margin Trades (`download_today_margin_trades`, `download_margin_trades_date`, `download_margin_trades_history`):** Fetches all pages for each date and saves `<business_date>.json` (falling back to the current local date or requested `date` when empty).
 
 ## API Overview
 
@@ -225,7 +229,10 @@ async fn main() -> Result<(), ClientError> {
 
 | Method | Return Type | Description |
 | :--- | :--- | :--- |
-| `margin_trades_report(page, size)` | `MarginTradesReportResponse` | Paginated margin trades report with aggregate amount invested |
+| `margin_trades_report(page, size, business_date)` | `MarginTradesReportResponse` | Paginated margin trades report with optional `YYYY-MM-DD` filter |
+| `download_today_margin_trades(directory)` | `()` | Fetches all pages for today's margin trades and saves `<date>.json` |
+| `download_margin_trades_date(date, directory)` | `()` | Fetches all pages for `YYYY-MM-DD` and saves `<date>.json` |
+| `download_margin_trades_history(directory)` | `()` | Walks backward saving margin trade files until 20 empty days |
 
 ## Error Handling
 

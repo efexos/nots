@@ -1,8 +1,16 @@
 //! Margin trading report response models.
 
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize};
 
 use crate::models::pagination::PageResponse;
+
+/// Deserializes a JSON `null` float field into `0.0`.
+fn deserialize_nullable_f64<'de, D>(deserializer: D) -> Result<f64, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    Ok(Option::<f64>::deserialize(deserializer)?.unwrap_or(0.0))
+}
 
 /// One security row in the margin trades report.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -25,10 +33,11 @@ pub struct MarginTradeReport {
 }
 
 /// Paginated margin trades report response including aggregate investment total.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct MarginTradesReportResponse {
     /// Aggregate amount invested across all margin trades in the report.
+    #[serde(default, deserialize_with = "deserialize_nullable_f64")]
     pub total_amount_invested: f64,
     /// Paginated margin trade entries and pagination metadata.
     #[serde(flatten)]
@@ -78,5 +87,63 @@ mod tests {
         assert_eq!(parsed.page.total_elements, 76);
         assert_eq!(parsed.page.content.len(), 1);
         assert_eq!(parsed.page.content[0].symbol, "ADBL");
+    }
+
+    #[test]
+    fn margin_trades_report_handles_null_or_missing_total_and_default() {
+        let null_total = r#"{
+            "content": [],
+            "pageable": {
+                "sort": {"sorted": false, "unsorted": true, "empty": true},
+                "pageSize": 20,
+                "pageNumber": 0,
+                "offset": 0,
+                "paged": true,
+                "unpaged": false
+            },
+            "totalAmountInvested": null,
+            "totalPages": 0,
+            "totalElements": 0,
+            "last": true,
+            "number": 0,
+            "size": 20,
+            "numberOfElements": 0,
+            "sort": {"sorted": false, "unsorted": true, "empty": true},
+            "first": true,
+            "empty": true
+        }"#;
+        let parsed: MarginTradesReportResponse =
+            serde_json::from_str(null_total).expect("null totalAmountInvested should parse");
+        assert_eq!(parsed.total_amount_invested, 0.0);
+        assert!(parsed.page.empty);
+
+        let missing_total = r#"{
+            "content": [],
+            "pageable": {
+                "sort": {"sorted": false, "unsorted": true, "empty": true},
+                "pageSize": 20,
+                "pageNumber": 0,
+                "offset": 0,
+                "paged": true,
+                "unpaged": false
+            },
+            "totalPages": 0,
+            "totalElements": 0,
+            "last": true,
+            "number": 0,
+            "size": 20,
+            "numberOfElements": 0,
+            "sort": {"sorted": false, "unsorted": true, "empty": true},
+            "first": true,
+            "empty": true
+        }"#;
+        let parsed_missing: MarginTradesReportResponse =
+            serde_json::from_str(missing_total).expect("missing totalAmountInvested should parse");
+        assert_eq!(parsed_missing.total_amount_invested, 0.0);
+
+        let default = MarginTradesReportResponse::default();
+        assert_eq!(default.total_amount_invested, 0.0);
+        assert!(default.page.empty);
+        assert!(default.page.content.is_empty());
     }
 }

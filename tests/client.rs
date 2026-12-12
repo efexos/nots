@@ -228,8 +228,11 @@ async fn margin_trades_report() -> Result<(), Box<dyn Error>> {
 
     tracing::info!("fetching margin trades report");
     let started = Instant::now();
-    let response =
-        tokio::time::timeout(DOWNLOAD_TIMEOUT, client.margin_trades_report(None, None)).await??;
+    let response = tokio::time::timeout(
+        DOWNLOAD_TIMEOUT,
+        client.margin_trades_report(None, None, None),
+    )
+    .await??;
 
     tracing::info!(
         row_count = response.page.content.len(),
@@ -240,6 +243,76 @@ async fn margin_trades_report() -> Result<(), Box<dyn Error>> {
         "margin trades report fetched"
     );
     tracing::debug!(?response, "margin trades report response");
+
+    Ok(())
+}
+
+#[tokio::test]
+async fn download_today_margin_trades() -> Result<(), Box<dyn Error>> {
+    init_tracing();
+    let client = client_for_download().await?;
+
+    tracing::info!(
+        directory = "data/margin_trades",
+        "starting margin trades download"
+    );
+    let started = Instant::now();
+    tokio::time::timeout(
+        DOWNLOAD_TIMEOUT,
+        client.download_today_margin_trades("data/margin_trades"),
+    )
+    .await??;
+    tracing::info!(
+        elapsed_seconds = started.elapsed().as_secs_f64(),
+        "margin trades download completed"
+    );
+
+    Ok(())
+}
+
+#[tokio::test]
+async fn download_margin_trades_date() -> Result<(), Box<dyn Error>> {
+    init_tracing();
+    let client = client_for_download().await?;
+
+    tracing::info!(
+        directory = "data/margin_trades",
+        date = "2026-12-08",
+        "starting margin trades date download"
+    );
+    let started = Instant::now();
+    tokio::time::timeout(
+        DOWNLOAD_TIMEOUT,
+        client.download_margin_trades_date("2026-12-08", "data/margin_trades"),
+    )
+    .await??;
+    tracing::info!(
+        elapsed_seconds = started.elapsed().as_secs_f64(),
+        "margin trades date download completed"
+    );
+
+    Ok(())
+}
+
+#[tokio::test]
+async fn download_margin_trades_history() -> Result<(), Box<dyn Error>> {
+    init_tracing();
+    let client = client_for_download().await?;
+
+    tracing::info!(
+        directory = "data/margin_trades",
+        "starting margin trades history download"
+    );
+    let started = Instant::now();
+    tokio::time::timeout(
+        DOWNLOAD_TIMEOUT,
+        client.download_margin_trades_history("data/margin_trades"),
+    )
+    .await??;
+    tracing::info!(
+        elapsed_seconds = started.elapsed().as_secs_f64(),
+        "margin trades history download completed"
+    );
 
     Ok(())
 }
