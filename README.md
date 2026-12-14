@@ -104,7 +104,7 @@ Add `nots` and `tokio` to your `Cargo.toml`:
 
 ```toml
 [dependencies]
-nots = "0.4.0"
+nots = "0.4.1"
 tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
 ```
 
