@@ -17,7 +17,7 @@ An unofficial asynchronous Rust client for querying Nepal Stock Exchange (NEPSE)
 - **Typed asynchronous API** across market status, indices, index graphs, rankings, market/sector summaries, margin trading reports, securities, order-book depth, notices, disclosures, press releases, daily prices, and floorsheets.
 - **Shared session state across `Client` clones** (`Arc`-backed `RwLock` session state, `Mutex` single-flight authentication gate, `OnceCell`-cached WebAssembly module, and pooled HTTPS transport via `reqkit`).
 - **Persistent session & User-Agent state** stored locally via `persistx` (`<config_dir>/nots/client_state.postcard`), with automatic `401` token refresh and fallback re-authentication.
-- **Bounded concurrent pagination** for daily-price and floorsheet downloads (up to 3 concurrent in-flight page requests, 100 ms start pacing, and up to 6 attempts with exponential backoff on transient transport failures).
+- **Bounded concurrent pagination** for daily-price, floorsheet, margin-trade, and index-history downloads (up to 3 concurrent in-flight page requests, 100 ms start pacing, and up to 6 attempts with exponential backoff on transient transport failures).
 - **Cross-platform WebAssembly token reconstruction** via `wasmer` (`v8-default` on Windows).
 
 ## TLS Certificates (`certs/`)
@@ -104,7 +104,7 @@ Add `nots` and `tokio` to your `Cargo.toml`:
 
 ```toml
 [dependencies]
-nots = "0.4.1"
+nots = "0.5.0"
 tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
 ```
 
@@ -159,10 +159,12 @@ async fn main() -> Result<(), ClientError> {
     client.download_today_floorsheet("data/floorsheet").await?;
     client.download_today_margin_trades("data/margin_trades").await?;
     client.download_margin_trades_date("2026-12-08", "data/margin_trades").await?;
+    client.download_today_index_history("data/indices").await?;
 
-    // Walk backward day-by-day until 20 consecutive empty dates are encountered.
+    // Download historical data into date-named JSON files.
     client.download_price_history("data/prices").await?;
     client.download_margin_trades_history("data/margin_trades").await?;
+    client.download_index_history("data/indices").await?;
 
     Ok(())
 }
@@ -171,6 +173,7 @@ async fn main() -> Result<(), ClientError> {
 - **Prices (`download_today_prices`, `download_today_prices_date`):** Uses the `business_date` from the first returned record, or falls back to the current local date (`download_today_prices`) or requested `date` (`download_today_prices_date`) when the response is empty.
 - **Floorsheet (`download_today_floorsheet`):** Sorts all fetched trades by `trade_time` and saves under the `business_date` from the first trade. If the response is empty, no file is written because no business date is available.
 - **Margin Trades (`download_today_margin_trades`, `download_margin_trades_date`, `download_margin_trades_history`):** Fetches all pages for each date and saves `<business_date>.json` (falling back to the current local date or requested `date` when empty).
+- **Index History (`download_today_index_history`, `download_index_history`):** Discovers all main and sector indices via `nepse_index()` and `sector_index()`, fetches their latest or full paginated history, groups records by `business_date`, and saves `<business_date>.json` sorted by `exchange_index_id`.
 
 ## API Overview
 
@@ -182,6 +185,9 @@ async fn main() -> Result<(), ClientError> {
 | `nepse_index()` | `IndexSnapshotResponse` | Latest NEPSE index snapshots |
 | `sector_index()` | `SectorIndexResponse` | Current sector index snapshots |
 | `index_graph(index_id)` | `IndexGraphResponse` | Intraday graph points for a main index or sub-index |
+| `index_history(index_id, page, size)` | `IndexHistoryResponse` | Paginated historical records for a main index or sub-index |
+| `download_today_index_history(directory)` | `()` | Fetches the latest history across all indices and saves `<date>.json` |
+| `download_index_history(directory)` | `()` | Fetches full history across all indices and saves one `<date>.json` per business date |
 | `market_summary()` | `MarketSummaryResponse` | Current aggregate market metrics |
 | `sector_summary(business_date)` | `SectorSummaryResponse` | Sector summaries (optional `YYYY-MM-DD` filter) |
 | `market_summary_history()` | `MarketSummaryHistoryResponse` | Historical daily market summaries |
@@ -253,13 +259,15 @@ All public fallible operations return `Result<_, ClientError>`:
 | `TaskJoin(tokio::task::JoinError)` | Spawned concurrent page-fetch task failed to join |
 | `InvalidVerificationSeed(i64)` | Server's market status ID was outside the supported verification seed table |
 
-## Integration Tests
+## Tests
 
-The integration test suite in [`tests/client.rs`](tests/client.rs) makes live HTTPS requests against `nepalstock.com` and writes downloaded JSON snapshots into the local gitignored `data/` directory (not tracked in git or published to crates.io). Make sure the intermediate CA certificate in `certs/` is trusted on your system before running live tests:
+Run the offline unit test suite with:
 
 ```sh
-cargo test --test client
+cargo test --lib
 ```
+
+Local live integration tests under `tests/` and downloaded snapshots under `data/` are gitignored and excluded from published crates.
 
 ## License
 

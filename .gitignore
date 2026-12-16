@@ -7,6 +7,9 @@ Cargo.lock
 # Local downloaded market data
 /data/
 
+# Local integration tests
+/tests/
+
 # macOS metadata
 .DS_Store
 
