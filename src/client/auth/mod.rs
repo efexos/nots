@@ -4,7 +4,7 @@
 //! mutex. The proof request and ordinary authenticated requests can use the HTTPS client
 //! concurrently, while token state is committed under a short write lock after both
 //! reconstructed tokens are available. Token reconstruction itself runs on Tokio's
-//! blocking pool because Wasmer's store cannot safely be moved between threads.
+//! blocking pool because Wasmi's store cannot safely be moved between threads.
 
 mod wasm;
 
@@ -279,7 +279,7 @@ impl crate::Client {
 
     /// Reconstructs both response tokens on Tokio's blocking pool.
     ///
-    /// Wasmer's store is intentionally thread-affine and therefore is created and used
+    /// Wasmi's store is intentionally thread-affine and therefore is created and used
     /// entirely inside the blocking task rather than being stored in the shareable client.
     async fn tokens(
         &self,
@@ -379,7 +379,7 @@ impl crate::Client {
             state.verification_seed_index = seed_index;
             state.clone()
         };
-        self.persist.save(&state).await?;
+        self.persist.save(&state)?;
 
         Ok(())
     }
@@ -407,7 +407,7 @@ impl crate::Client {
         let auth_resp: crate::models::auth::AuthResponse = serde_json::from_value(v)?;
         self.save(auth_resp, false).await?;
         let state = self.session.read().await.clone();
-        self.persist.save(&state).await?;
+        self.persist.save(&state)?;
         Ok(())
     }
 
@@ -419,7 +419,7 @@ impl crate::Client {
         &self,
         mode: PostVerificationMode,
     ) -> Result<i32, crate::ClientError> {
-        let day = jiff::ZonedDateTime::now().date().day() as i32;
+        let day = i32::from(crate::client::date::CivilDate::today_local().day());
         let session = self.session.read().await;
         compute_post_verification_code(
             session.verification_seed_index,

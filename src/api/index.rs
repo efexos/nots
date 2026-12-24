@@ -125,7 +125,7 @@ impl Client {
         let (date, records) = group_index_history_by_date(latest_records)
             .into_iter()
             .next_back()
-            .unwrap_or_else(|| (jiff::ZonedDateTime::now().date().to_string(), Vec::new()));
+            .unwrap_or_else(|| (crate::client::date::CivilDate::today_local().to_string(), Vec::new()));
 
         let file_path = directory.join(format!("{date}.json"));
         let content = serde_json::to_vec_pretty(&records)?;
@@ -182,8 +182,8 @@ impl Client {
 
     /// Collects all unique main and sector index IDs in ascending order.
     async fn all_index_ids(&self) -> Result<Vec<u64>, ClientError> {
-        let (nepse_indices, sector_indices) =
-            tokio::try_join!(self.nepse_index(), self.sector_index())?;
+        let nepse_indices = self.nepse_index().await?;
+        let sector_indices = self.sector_index().await?;
 
         let mut index_ids = BTreeSet::new();
         for snapshot in nepse_indices {

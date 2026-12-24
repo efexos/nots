@@ -16,9 +16,9 @@ An unofficial asynchronous Rust client for querying Nepal Stock Exchange (NEPSE)
 
 - **Typed asynchronous API** across market status, indices, index graphs, rankings, market/sector summaries, margin trading reports, securities, order-book depth, notices, disclosures, press releases, daily prices, and floorsheets.
 - **Shared session state across `Client` clones** (`Arc`-backed `RwLock` session state, `Mutex` single-flight authentication gate, `OnceCell`-cached WebAssembly module, and pooled HTTPS transport via `reqkit`).
-- **Persistent session & User-Agent state** stored locally via `persistx` (`<config_dir>/nots/client_state.postcard`), with automatic `401` token refresh and fallback re-authentication.
+- **Persistent session & User-Agent state** stored locally via `persistx` (`<config_dir>/nots/client_state.bin`), with automatic `401` token refresh and fallback re-authentication.
 - **Bounded concurrent pagination** for daily-price, floorsheet, margin-trade, and index-history downloads (up to 3 concurrent in-flight page requests, 100 ms start pacing, and up to 6 attempts with exponential backoff on transient transport failures).
-- **Cross-platform WebAssembly token reconstruction** via `wasmer` (`v8-default` on Windows).
+- **Cross-platform WebAssembly token reconstruction** via `wasmi`.
 
 ## TLS Certificates (`certs/`)
 
@@ -104,7 +104,7 @@ Add `nots` and `tokio` to your `Cargo.toml`:
 
 ```toml
 [dependencies]
-nots = "0.5.0"
+nots = "0.6.0"
 tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
 ```
 
@@ -255,7 +255,7 @@ All public fallible operations return `Result<_, ClientError>`:
 | `MissingRefreshToken` | Session refresh attempted without a stored refresh token |
 | `Json(serde_json::Error)` | JSON deserialization or pretty-serialization failure |
 | `Io(std::io::Error)` | Local directory creation or file write error |
-| `Date(jiff::Error)` | Business-date parsing or calendar arithmetic error |
+| `Date(DateError)` | Business-date parsing or calendar arithmetic error |
 | `TaskJoin(tokio::task::JoinError)` | Spawned concurrent page-fetch task failed to join |
 | `InvalidVerificationSeed(i64)` | Server's market status ID was outside the supported verification seed table |
 

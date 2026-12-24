@@ -39,4 +39,4 @@ mod client;
 /// Typed request and response models used by the exchange API.
 pub mod models;
 
-pub use client::{Client, ClientError, WasmError};
+pub use client::{Client, ClientError, DateError, WasmError};

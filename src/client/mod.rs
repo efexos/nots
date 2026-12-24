@@ -1,11 +1,13 @@
 //! Client state, session persistence, and shared HTTPS transport initialization.
 
 mod auth;
+pub(crate) mod date;
 mod error;
 mod session;
 pub(crate) mod transport;
 
 pub use auth::WasmError;
+pub use date::DateError;
 pub use error::ClientError;
 
 use persistx::Persist;
@@ -20,7 +22,7 @@ pub(crate) const HOST: &str = "nepalstock.com";
 /// Application folder name used by [`persistx::Persist`] for session storage.
 const PERSISTENCE_NAMESPACE: &str = "nots";
 /// Filename used to store serialized [`SessionState`] under the config directory.
-const PERSISTENCE_FILE: &str = "client_state.postcard";
+const PERSISTENCE_FILE: &str = "client_state.bin";
 
 /// Thread-safe client for authenticated Nepal Stock Exchange requests.
 ///
@@ -47,11 +49,11 @@ impl Client {
     /// Construct the client inside the Tokio runtime that will execute its requests.
     pub async fn new() -> Result<Self, ClientError> {
         let persist = Persist::<SessionState>::new(PERSISTENCE_NAMESPACE, PERSISTENCE_FILE);
-        let mut session = persist.load().await?;
+        let mut session = persist.load()?;
 
         if session.agent.is_empty() || reqkit::HeaderValue::from_str(&session.agent).is_err() {
             session.agent = build_user_agent(BestEffort)?;
-            persist.save(&session).await?;
+            persist.save(&session)?;
         }
 
         Ok(Self {

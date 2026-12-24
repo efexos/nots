@@ -9,7 +9,7 @@ use crate::{
     client::transport::PostVerificationMode,
     models::{pagination::PageResponse, prices::DailyPrice},
 };
-use jiff::ToSpan;
+use crate::client::date::CivilDate;
 use std::{path::Path, time::Duration};
 use tokio::task::JoinSet;
 
@@ -76,7 +76,7 @@ impl Client {
         let date = prices
             .first()
             .map(|price| price.business_date.clone())
-            .unwrap_or_else(|| jiff::ZonedDateTime::now().date().to_string());
+            .unwrap_or_else(|| CivilDate::today_local().to_string());
         let directory = directory.as_ref();
         tokio::fs::create_dir_all(directory).await?;
         let file_path = directory.join(format!("{date}.json"));
@@ -136,9 +136,7 @@ impl Client {
                 price_count = latest_prices.len(),
                 "saved daily prices"
             );
-            latest_business_date
-                .parse::<jiff::civil::Date>()?
-                .checked_sub(1.day())?
+            CivilDate::parse(latest_business_date)?.prev_day()?
         } else {
             return Ok(());
         };
@@ -169,7 +167,7 @@ impl Client {
                 );
             }
 
-            date = date.checked_sub(1.day())?;
+            date = date.prev_day()?;
         }
 
         Ok(())
