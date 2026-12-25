@@ -14,7 +14,7 @@ exclude = ["/data/", "/tests/"]
 
 [dependencies]
 persistx = "1.0.0"
-reqkit = "0.2.0"
+reqkit = "0.2.1"
 serde = { version = "1.0.230", features = ["derive"] }
 serde_json = "1.0.157"
 tokio = { version = "1.55.0", features = ["fs", "rt", "sync", "time"] }
