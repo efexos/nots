@@ -56,27 +56,38 @@ impl Client {
     ///
     /// The first page reveals the total page count. Up to three page requests remain in flight,
     /// with their starts spaced by a short interval to avoid bursts. Transient transport errors
-    /// receive up to six total attempts with exponential backoff. All pages must succeed before
-    /// the combined records are sorted and written; an empty response produces no file because
-    /// it contains no business date.
+    /// and upstream throttling responses (including NEPSE's rate-limit `404`) receive up to six
+    /// total attempts with exponential backoff and a shared cooldown across concurrent workers.
+    /// All pages must succeed before the combined records are sorted, deduplicated, and written;
+    /// an empty response produces no file because it contains no business date.
     pub async fn download_today_floorsheet(
         &self,
         directory: impl AsRef<Path>,
     ) -> Result<(), ClientError> {
-        let first_page = self
-            .floorsheet_page(FloorsheetOptions {
-                size: Some(500),
-                sort: Some(FloorsheetSort::ContractId),
-                direction: Some(SortDirection::Asc),
-                ..FloorsheetOptions::default()
-            })
-            .await?;
+        let pacer = PageRequestPacer::new();
+        let first_page = retry_page_request("floorsheet", 1, pacer.clone(), || {
+            let client = self.clone();
+            async move {
+                client
+                    .floorsheet_page(FloorsheetOptions {
+                        size: Some(500),
+                        sort: Some(FloorsheetSort::ContractId),
+                        direction: Some(SortDirection::Asc),
+                        ..FloorsheetOptions::default()
+                    })
+                    .await
+            }
+        })
+        .await?;
 
         let total_pages = first_page.floorsheets.total_pages;
-        let mut floorsheets = first_page.floorsheets.content;
+        let mut floorsheets = Vec::with_capacity(
+            usize::try_from(first_page.floorsheets.total_elements)
+                .unwrap_or(first_page.floorsheets.content.len()),
+        );
+        floorsheets.extend(first_page.floorsheets.content);
         let mut next_page = 1;
         let mut pending = JoinSet::new();
-        let pacer = PageRequestPacer::new();
 
         tracing::debug!(
             page = 1,
@@ -132,6 +143,7 @@ impl Client {
                 .cmp(&right.trade_time)
                 .then_with(|| left.contract_id.cmp(&right.contract_id))
         });
+        floorsheets.dedup_by_key(|trade| trade.contract_id);
 
         let directory = directory.as_ref();
         tokio::fs::create_dir_all(directory).await?;
