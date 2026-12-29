@@ -106,13 +106,11 @@ impl crate::Client {
     async fn download_wasm_bytes(&self) -> Result<Vec<u8>, crate::ClientError> {
         let mut last_error = None;
 
-        let headers = self
-            .build_headers(crate::client::transport::HeaderOptions {
-                accept: "*/*",
-                referer: None,
-                extra_headers: &[],
-            })
-            .await;
+        let headers = self.build_headers(crate::client::transport::HeaderOptions {
+            accept: "*/*",
+            referer: None,
+            extra_headers: &[],
+        });
 
         for attempt in 1..=3 {
             let req = reqkit::HttpRequest {

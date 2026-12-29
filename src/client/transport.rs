@@ -10,7 +10,7 @@ use reqkit::{
     HeaderMap, HeaderName, HeaderValue, Method,
     header::{
         ACCEPT, ACCEPT_ENCODING, ACCEPT_LANGUAGE, CONTENT_LENGTH, CONTENT_TYPE, HOST, ORIGIN,
-        REFERER, USER_AGENT,
+        REFERER,
     },
 };
 use serde::de::DeserializeOwned;
@@ -43,9 +43,8 @@ pub(crate) struct RequestOptions<'a> {
 }
 
 impl crate::Client {
-    /// Builds the default service headers and adds valid caller-supplied headers.
-    pub(crate) async fn build_headers(&self, options: HeaderOptions<'_>) -> reqkit::HeaderMap {
-        let agent = self.session.read().await.agent.clone();
+    /// Builds the default service headers and enforces emulated browser headers.
+    pub(crate) fn build_headers(&self, options: HeaderOptions<'_>) -> reqkit::HeaderMap {
         let mut headers = HeaderMap::new();
 
         if let Ok(accept) = HeaderValue::from_str(options.accept) {
@@ -64,9 +63,6 @@ impl crate::Client {
         if let Ok(referer) = HeaderValue::from_str(&referer) {
             headers.insert(REFERER, referer);
         }
-        if let Ok(agent) = HeaderValue::from_str(&agent) {
-            headers.insert(USER_AGENT, agent);
-        }
 
         for (k, v) in options.extra_headers {
             if let (Ok(name), Ok(val)) = (k.parse::<HeaderName>(), v.parse::<HeaderValue>()) {
@@ -74,6 +70,7 @@ impl crate::Client {
             }
         }
 
+        self.browser.apply_headers(&mut headers);
         headers
     }
 
@@ -102,17 +99,15 @@ impl crate::Client {
             ));
         }
 
-        let mut headers = self
-            .build_headers(HeaderOptions {
-                accept: if decode_body {
-                    "application/json, text/plain, */*"
-                } else {
-                    "*/*"
-                },
-                referer: options.referer,
-                extra_headers: &extras,
-            })
-            .await;
+        let mut headers = self.build_headers(HeaderOptions {
+            accept: if decode_body {
+                "application/json, text/plain, */*"
+            } else {
+                "*/*"
+            },
+            referer: options.referer,
+            extra_headers: &extras,
+        });
 
         let body = match &options.body {
             Some(body) => {

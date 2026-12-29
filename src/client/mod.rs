@@ -1,6 +1,7 @@
 //! Client state, session persistence, and shared HTTPS transport initialization.
 
 mod auth;
+mod browser;
 pub(crate) mod date;
 mod error;
 mod session;
@@ -10,12 +11,12 @@ pub use auth::WasmError;
 pub use date::DateError;
 pub use error::ClientError;
 
+use browser::BrowserProfile;
 use persistx::Persist;
 use reqkit::HttpClient;
 use session::SessionState;
 use std::sync::Arc;
 use tokio::sync::{Mutex, OnceCell, RwLock};
-use ua::{UaStrictness::BestEffort, build_user_agent};
 
 /// Target hostname for all HTTPS API requests.
 pub(crate) const HOST: &str = "nepalstock.com";
@@ -38,6 +39,8 @@ pub struct Client {
     authentication_lock: Arc<Mutex<()>>,
     /// Host-scoped HTTPS client with connection pooling and response decoding.
     https: HttpClient,
+    /// Emulated browser identity (`User-Agent` and matching Client Hints / Fetch headers).
+    browser: Arc<BrowserProfile>,
     /// Disk persistence handle for saving and reloading [`SessionState`].
     persist: Persist<SessionState>,
 }
@@ -51,8 +54,9 @@ impl Client {
         let persist = Persist::<SessionState>::new(PERSISTENCE_NAMESPACE, PERSISTENCE_FILE);
         let mut session = persist.load()?;
 
-        if session.agent.is_empty() || reqkit::HeaderValue::from_str(&session.agent).is_err() {
-            session.agent = build_user_agent(BestEffort)?;
+        let (browser, regenerated) = BrowserProfile::resolve(&session.agent);
+        if regenerated {
+            session.agent = browser.user_agent().to_owned();
             persist.save(&session)?;
         }
 
@@ -61,6 +65,7 @@ impl Client {
             session: Arc::new(RwLock::new(session)),
             authentication_lock: Arc::new(Mutex::new(())),
             https: HttpClient::new_https(HOST)?,
+            browser: Arc::new(browser),
             persist,
         })
     }

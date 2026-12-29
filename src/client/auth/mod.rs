@@ -91,13 +91,11 @@ impl crate::Client {
     async fn proof(&self) -> Result<auth::AuthResponse, crate::ClientError> {
         let mut last_error = None;
 
-        let headers = self
-            .build_headers(crate::client::transport::HeaderOptions {
-                accept: "application/json, text/plain, */*",
-                referer: None,
-                extra_headers: &[],
-            })
-            .await;
+        let headers = self.build_headers(crate::client::transport::HeaderOptions {
+            accept: "application/json, text/plain, */*",
+            referer: None,
+            extra_headers: &[],
+        });
 
         for attempt in 1..=3 {
             let req = reqkit::HttpRequest {

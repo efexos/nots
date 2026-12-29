@@ -16,7 +16,7 @@ An unofficial asynchronous Rust client for querying Nepal Stock Exchange (NEPSE)
 
 - **Typed asynchronous API** across market status, indices, index graphs, rankings, market/sector summaries, margin trading reports, securities, order-book depth, notices, disclosures, press releases, daily prices, and floorsheets.
 - **Shared session state across `Client` clones** (`Arc`-backed `RwLock` session state, `Mutex` single-flight authentication gate, `OnceCell`-cached WebAssembly module, and pooled HTTPS transport via `reqkit`).
-- **Persistent session & User-Agent state** stored locally via `persistx` (`<config_dir>/nots/client_state.bin`), with automatic `401` token refresh and fallback re-authentication.
+- **Persistent session & browser emulation** stored locally via `persistx` (`<config_dir>/nots/client_state.bin`), always emulating a real browser `User-Agent` (with matching `Sec-CH-UA*` / `Sec-Fetch-*` headers and automatic browser preset fallback in headless environments), plus automatic `401` token refresh and fallback re-authentication.
 - **Bounded concurrent pagination** for daily-price, floorsheet, margin-trade, and index-history downloads (up to 3 concurrent in-flight page requests, 100 ms start pacing, and up to 6 attempts with exponential backoff on transient transport failures).
 - **Cross-platform WebAssembly token reconstruction** via `wasmi`.
 

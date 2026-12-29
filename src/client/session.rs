@@ -19,7 +19,7 @@ pub(crate) struct SessionState {
     pub(crate) is_display_active: bool,
     /// Optional popup document identifier returned by the authentication endpoint.
     pub(crate) popup_doc_for: Option<String>,
-    /// Persisted `User-Agent` header value generated once per state file.
+    /// Persisted browser `User-Agent` header value generated once per state file.
     pub(crate) agent: String,
     /// Market-open status identifier used as the lookup index into `POST_CODE_SEEDS`.
     pub(crate) verification_seed_index: usize,
