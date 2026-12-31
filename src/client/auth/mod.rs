@@ -1,17 +1,32 @@
-//! Authentication proof, token handling, and session refresh operations.
+//! Authentication proof, token reconstruction, and session refresh operations.
 //!
 //! All state-changing authentication paths run under the client's shared authentication
-//! mutex. The proof request and ordinary authenticated requests can use the HTTPS client
-//! concurrently, while token state is committed under a short write lock after both
-//! reconstructed tokens are available. Token reconstruction itself runs on Tokio's
-//! blocking pool because Wasmi's store cannot safely be moved between threads.
+//! mutex. Initial authentication overlaps downloading/compiling `css.wasm` with the
+//! `/api/authenticate/prove` challenge request via `tokio::try_join!`, and refresh overlaps
+//! lazy Wasm compilation with `/api/authenticate/refresh-token`. Reconstructed tokens are
+//! stored in zeroized [`keycrypt::SecretString`] containers and persisted asynchronously via
+//! `persistx` + `keycrypt` without blocking Tokio worker threads.
 
 mod wasm;
 
+use std::time::Duration;
+
+use keycrypt::SecretString;
+use reqkit::{Bytes, Method, StatusCode};
+use serde::Serialize;
+
+use crate::client::session::{AuthSnapshot, AuthUpdate};
+use crate::client::transport::{RequestOptions, decode_json_response};
 use crate::models::auth;
-use wasm::Wasm;
+pub(crate) use wasm::CompiledWasm;
+use wasm::WasmInstance;
 
 pub use wasm::WasmError;
+
+/// Maximum retry attempts for `/api/authenticate/prove`.
+const PROOF_ATTEMPTS: u8 = 3;
+/// Base retry delay for `/api/authenticate/prove`.
+const PROOF_RETRY_DELAY: Duration = Duration::from_millis(300);
 
 /// Selects the salt-index branch used when computing POST body verification codes.
 #[derive(Clone, Copy)]
@@ -42,12 +57,66 @@ struct TokenOptions<'a> {
     is_refresh_token: bool,
 }
 
+/// Borrowed payload serialized directly for `/api/authenticate/refresh-token` without `serde_json::Value`.
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct RefreshTokenRequest<'a> {
+    refresh_token: &'a str,
+}
+
 /// Validates a Wasm export index is non-negative before converting to `usize`.
 fn wasm_index(name: &str, value: i32) -> Result<usize, WasmError> {
     usize::try_from(value).map_err(|_| WasmError::Function {
         function: name.to_owned(),
         message: format!("returned negative index: {value}"),
     })
+}
+
+/// Slices a scrambled token string by the five cut indices `[cdx, rdx, bdx, ndx, mdx]`.
+///
+/// Uses direct zero-allocation byte slicing for ASCII tokens (all JWTs) and falls back to
+/// Unicode scalar indexing for non-ASCII inputs while preserving exact boundary semantics.
+fn reconstruct_token_from_indices(token: &str, cuts: [usize; 5]) -> SecretString {
+    let [cdx, rdx, bdx, ndx, mdx] = cuts;
+
+    if token.is_ascii() {
+        let len = token.len();
+        let mut result = String::with_capacity(len);
+        let ranges = [
+            (0, cdx.min(len)),
+            (cdx.saturating_add(1), rdx.min(len)),
+            (rdx.saturating_add(1), bdx.min(len)),
+            (bdx.saturating_add(1), ndx.min(len)),
+            (ndx.saturating_add(1), mdx.min(len)),
+            (mdx.saturating_add(1), len),
+        ];
+        for (start, end) in ranges {
+            if start < end {
+                result.push_str(&token[start..end]);
+            }
+        }
+        return SecretString::new(result);
+    }
+
+    let chars: Vec<char> = token.chars().collect();
+    let len = chars.len();
+    let mut result = String::with_capacity(token.len());
+    let ranges = [
+        (0, cdx.min(len)),
+        (cdx.saturating_add(1), rdx.min(len)),
+        (rdx.saturating_add(1), bdx.min(len)),
+        (bdx.saturating_add(1), ndx.min(len)),
+        (ndx.saturating_add(1), mdx.min(len)),
+        (mdx.saturating_add(1), len),
+    ];
+    for (start, end) in ranges {
+        if start < end {
+            for &ch in &chars[start..end] {
+                result.push(ch);
+            }
+        }
+    }
+    SecretString::new(result)
 }
 
 /// Computes a POST body verification `id` from the seed index, day of month, and proof salts.
@@ -87,156 +156,252 @@ impl crate::Client {
     /// Requests the server challenge used to establish an authenticated session.
     ///
     /// Transient transport and non-success HTTP responses are retried up to three times,
-    /// with a short delay between attempts. An explicit `401` is returned immediately.
+    /// honoring `Retry-After` headers when present. An explicit `401` is returned immediately.
     async fn proof(&self) -> Result<auth::AuthResponse, crate::ClientError> {
         let mut last_error = None;
 
-        let headers = self.build_headers(crate::client::transport::HeaderOptions {
-            accept: "application/json, text/plain, */*",
-            referer: None,
-            extra_headers: &[],
-        });
-
-        for attempt in 1..=3 {
-            let req = reqkit::HttpRequest {
-                method: reqkit::Method::GET,
-                path: "/api/authenticate/prove",
-                headers: headers.clone(),
-                body: reqkit::Bytes::new(),
-            };
-            match self.https.send_bytes_decoded(req).await {
-                Ok((status, resp_headers, body)) => {
-                    if status == 401 {
+        for attempt in 1..=PROOF_ATTEMPTS {
+            match self.inner.https.get("/api/authenticate/prove").send().await {
+                Ok(response) => {
+                    if response.status() == StatusCode::UNAUTHORIZED {
                         return Err(crate::ClientError::Unauthorized);
                     }
-                    if !(200..300).contains(&status) {
-                        last_error = Some(crate::ClientError::HttpError(
-                            reqkit::HttpError::Status(status),
-                        ));
+                    if !response.is_success() {
+                        let retry_after = response.retry_after();
+                        let err = response
+                            .error_for_status()
+                            .expect_err("non-2xx status must error");
+                        last_error = Some(crate::ClientError::HttpError(err));
+                        if attempt < PROOF_ATTEMPTS {
+                            let delay = retry_after
+                                .unwrap_or(PROOF_RETRY_DELAY)
+                                .min(Duration::from_secs(5));
+                            tokio::time::sleep(delay).await;
+                        }
                     } else {
-                        let content_type = resp_headers
-                            .get(reqkit::header::CONTENT_TYPE)
-                            .and_then(|v| v.to_str().ok())
-                            .unwrap_or("unknown");
-                        let preview = String::from_utf8_lossy(&body)
-                            .trim()
-                            .chars()
-                            .take(200)
-                            .collect::<String>();
-                        return serde_json::from_slice::<auth::AuthResponse>(&body).map_err(|e| {
-                            crate::ClientError::HttpError(reqkit::HttpError::Json(format!(
-                                "Auth proof JSON parsing failed: {} \
-                                 (status={}, content_type={}, body={})",
-                                e, status, content_type, preview,
-                            )))
-                        });
+                        return decode_json_response(&response);
                     }
                 }
-                Err(e) => {
-                    last_error = Some(crate::ClientError::HttpError(e));
+                Err(err) => {
+                    let delay = err
+                        .retry_after()
+                        .unwrap_or(PROOF_RETRY_DELAY)
+                        .min(Duration::from_secs(5));
+                    last_error = Some(crate::ClientError::HttpError(err));
+                    if attempt < PROOF_ATTEMPTS {
+                        tokio::time::sleep(delay).await;
+                    }
                 }
             }
-            if attempt < 3 {
-                tokio::time::sleep(std::time::Duration::from_millis(300)).await;
-            }
         }
-        Err(last_error.expect("At least one attempt was made"))
+
+        Err(last_error.expect("at least one attempt was made"))
     }
 
-    /// Rebuilds one token by asking the server's WebAssembly exports for five indices.
-    ///
-    /// Each export receives its own server-defined ordering of the five salts. The returned
-    /// indices partition the token into contiguous character ranges, which are appended in
-    /// their existing order below. The separate ordering for refresh tokens mirrors the
-    /// server protocol and must remain unchanged.
-    fn token(wasm: &mut Wasm, options: TokenOptions<'_>) -> Result<String, WasmError> {
+    /// Rebuilds one token by invoking the five exported Wasm salt functions.
+    fn token(wasm: &mut WasmInstance, options: TokenOptions<'_>) -> Result<SecretString, WasmError> {
+        let s = options.salts;
         let (cdx_args, rdx_args, bdx_args, ndx_args, mdx_args) = if options.is_refresh_token {
             (
-                [
-                    options.salts[1],
-                    options.salts[0],
-                    options.salts[2],
-                    options.salts[4],
-                    options.salts[3],
-                ],
-                [
-                    options.salts[1],
-                    options.salts[0],
-                    options.salts[2],
-                    options.salts[3],
-                    options.salts[4],
-                ],
-                [
-                    options.salts[1],
-                    options.salts[0],
-                    options.salts[3],
-                    options.salts[2],
-                    options.salts[4],
-                ],
-                [
-                    options.salts[1],
-                    options.salts[0],
-                    options.salts[3],
-                    options.salts[2],
-                    options.salts[4],
-                ],
-                [
-                    options.salts[1],
-                    options.salts[0],
-                    options.salts[3],
-                    options.salts[2],
-                    options.salts[4],
-                ],
+                [s[1], s[0], s[2], s[4], s[3]],
+                [s[1], s[0], s[2], s[3], s[4]],
+                [s[1], s[0], s[3], s[2], s[4]],
+                [s[1], s[0], s[3], s[2], s[4]],
+                [s[1], s[0], s[3], s[2], s[4]],
             )
         } else {
             (
-                [
-                    options.salts[0],
-                    options.salts[1],
-                    options.salts[2],
-                    options.salts[3],
-                    options.salts[4],
-                ],
-                [
-                    options.salts[0],
-                    options.salts[1],
-                    options.salts[3],
-                    options.salts[2],
-                    options.salts[4],
-                ],
-                [
-                    options.salts[0],
-                    options.salts[1],
-                    options.salts[3],
-                    options.salts[2],
-                    options.salts[4],
-                ],
-                [
-                    options.salts[0],
-                    options.salts[1],
-                    options.salts[3],
-                    options.salts[2],
-                    options.salts[4],
-                ],
-                [
-                    options.salts[0],
-                    options.salts[1],
-                    options.salts[3],
-                    options.salts[2],
-                    options.salts[4],
-                ],
+                [s[0], s[1], s[2], s[3], s[4]],
+                [s[0], s[1], s[3], s[2], s[4]],
+                [s[0], s[1], s[3], s[2], s[4]],
+                [s[0], s[1], s[3], s[2], s[4]],
+                [s[0], s[1], s[3], s[2], s[4]],
             )
         };
 
-        let cdx = wasm_index("cdx", wasm.call("cdx", cdx_args)?)?;
-        let rdx = wasm_index("rdx", wasm.call("rdx", rdx_args)?)?;
-        let bdx = wasm_index("bdx", wasm.call("bdx", bdx_args)?)?;
-        let ndx = wasm_index("ndx", wasm.call("ndx", ndx_args)?)?;
-        let mdx = wasm_index("mdx", wasm.call("mdx", mdx_args)?)?;
+        let cuts = [
+            wasm_index("cdx", wasm.call("cdx", cdx_args)?)?,
+            wasm_index("rdx", wasm.call("rdx", rdx_args)?)?,
+            wasm_index("bdx", wasm.call("bdx", bdx_args)?)?,
+            wasm_index("ndx", wasm.call("ndx", ndx_args)?)?,
+            wasm_index("mdx", wasm.call("mdx", mdx_args)?)?,
+        ];
 
-        let chars: Vec<char> = options.token.chars().collect();
+        Ok(reconstruct_token_from_indices(options.token, cuts))
+    }
+
+    /// Reconstructs both response tokens on Tokio's blocking pool using the precompiled Wasm module.
+    async fn tokens(
+        compiled: CompiledWasm,
+        response: &auth::AuthResponse,
+    ) -> Result<(SecretString, SecretString), crate::ClientError> {
+        let access_token = response.access_token.clone();
+        let refresh_token = response.refresh_token.clone();
+        let salts = [
+            response.salt1,
+            response.salt2,
+            response.salt3,
+            response.salt4,
+            response.salt5,
+        ];
+
+        let tokens = tokio::task::spawn_blocking(move || {
+            let mut wasm = compiled.instantiate()?;
+            let access_token = Self::token(
+                &mut wasm,
+                TokenOptions {
+                    token: &access_token,
+                    salts,
+                    is_refresh_token: false,
+                },
+            )?;
+            let refresh_token = Self::token(
+                &mut wasm,
+                TokenOptions {
+                    token: &refresh_token,
+                    salts,
+                    is_refresh_token: true,
+                },
+            )?;
+            Ok::<_, WasmError>((access_token, refresh_token))
+        })
+        .await
+        .map_err(|error| {
+            crate::ClientError::Wasm(WasmError::Function {
+                function: "wasm worker".to_owned(),
+                message: error.to_string(),
+            })
+        })??;
+
+        Ok(tokens)
+    }
+
+    /// Updates in-memory authentication state from a server response.
+    async fn commit_auth_response(
+        &self,
+        compiled: CompiledWasm,
+        res: auth::AuthResponse,
+        is_initial_auth: bool,
+    ) -> Result<(), crate::ClientError> {
+        let salts = [res.salt1, res.salt2, res.salt3, res.salt4, res.salt5];
+        let (access_token, refresh_token) = Self::tokens(compiled, &res).await?;
+
+        self.write_session().update_auth(AuthUpdate {
+            access_token,
+            refresh_token,
+            salts,
+            is_initial_auth,
+            timestamp: res.server_time,
+            is_display_active: res.is_display_active,
+            popup_doc_for: res.popup_doc_for,
+        });
+
+        Ok(())
+    }
+
+    /// Performs the initial authentication flow and persists the resulting encrypted state.
+    ///
+    /// Downloads/compiles `css.wasm` and fetches `/api/authenticate/prove` concurrently via
+    /// [`crate::client::try_join2`] to eliminate one full network round-trip on cold start.
+    pub(crate) async fn authenticate(&self) -> Result<(), crate::ClientError> {
+        let (compiled, proof) =
+            crate::client::try_join2(self.compiled_wasm(), self.proof()).await?;
+        self.commit_auth_response(compiled, proof, true).await?;
+
+        let market: crate::models::market::MarketOpen = self
+            .request_json_direct(RequestOptions {
+                method: Method::GET,
+                path: "/api/nots/nepse-data/market-open",
+                body: None,
+                referer: None,
+                timeout: None,
+            })
+            .await?;
+
+        let seed_index = usize::try_from(market.id)
+            .ok()
+            .filter(|&idx| idx < POST_CODE_SEEDS.len())
+            .ok_or(crate::ClientError::InvalidVerificationSeed(market.id))?;
+
+        let state = self.write_session().set_verification_seed(seed_index);
+        self.inner.store.save(state).await?;
+
+        Ok(())
+    }
+
+    /// Refreshes the current session with its stored refresh token.
+    ///
+    /// Overlaps lazy Wasm compilation with the `/api/authenticate/refresh-token` POST request.
+    pub(crate) async fn refresh(&self, referer: Option<&str>) -> Result<(), crate::ClientError> {
+        let refresh_token = self.read_session().refresh_token();
+        if refresh_token.is_empty() {
+            return Err(crate::ClientError::MissingRefreshToken);
+        }
+
+        let payload = serde_json::to_vec(&RefreshTokenRequest {
+            refresh_token: refresh_token.as_str(),
+        })?;
+        drop(refresh_token);
+
+        let (compiled, auth_resp) = crate::client::try_join2(
+            self.compiled_wasm(),
+            self.request_json_direct::<auth::AuthResponse>(RequestOptions {
+                method: Method::POST,
+                path: "/api/authenticate/refresh-token",
+                body: Some(Bytes::from(payload)),
+                referer,
+                timeout: None,
+            }),
+        )
+        .await?;
+
+        self.commit_auth_response(compiled, auth_resp, false).await?;
+        let state = self.read_session().clone_state();
+        self.inner.store.save(state).await?;
+        Ok(())
+    }
+
+    /// Computes the POST verification `id` directly from an already-acquired [`AuthSnapshot`].
+    pub(crate) fn verification_code_from_snapshot(
+        snapshot: &AuthSnapshot,
+        mode: PostVerificationMode,
+    ) -> Result<i32, crate::ClientError> {
+        let day = i32::from(crate::client::date::CivilDate::today_local().day());
+        compute_post_verification_code(
+            snapshot.verification_seed_index,
+            day,
+            snapshot.proof_salts,
+            mode,
+        )
+    }
+
+    /// Returns an authenticated [`AuthSnapshot`], running initial authentication once if needed.
+    ///
+    /// The fast path acquires a nanosecond synchronous read lock with zero heap allocations.
+    pub(crate) async fn authenticated_snapshot(&self) -> Result<AuthSnapshot, crate::ClientError> {
+        let snap = self.read_session().snapshot();
+        if snap.auth_header.is_some() {
+            return Ok(snap);
+        }
+
+        let _auth_guard = self.inner.authentication_lock.lock().await;
+        let snap = self.read_session().snapshot();
+        if snap.auth_header.is_some() {
+            return Ok(snap);
+        }
+
+        self.authenticate().await?;
+        Ok(self.read_session().snapshot())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn reference_reconstruct(token: &str, [cdx, rdx, bdx, ndx, mdx]: [usize; 5]) -> String {
+        let chars: Vec<char> = token.chars().collect();
         let mut result = String::new();
-
         for &ch in chars.iter().take(cdx.min(chars.len())) {
             result.push(ch);
         }
@@ -271,184 +436,25 @@ impl crate::Client {
         for &ch in chars.iter().skip(mdx.saturating_add(1)) {
             result.push(ch);
         }
-
-        Ok(result)
+        result
     }
 
-    /// Reconstructs both response tokens on Tokio's blocking pool.
-    ///
-    /// Wasmi's store is intentionally thread-affine and therefore is created and used
-    /// entirely inside the blocking task rather than being stored in the shareable client.
-    async fn tokens(
-        &self,
-        response: &auth::AuthResponse,
-    ) -> Result<(String, String), crate::ClientError> {
-        let wasm_bytes = self.wasm_bytes().await?;
-        let access_token = response.access_token.clone();
-        let refresh_token = response.refresh_token.clone();
-        let salts = [
-            response.salt1,
-            response.salt2,
-            response.salt3,
-            response.salt4,
-            response.salt5,
+    #[test]
+    fn fast_token_reconstruction_matches_reference_across_edge_cases() {
+        let cases = [
+            ("abcdefghijklmnopqrstuvwxyz0123456789", [2, 7, 12, 18, 25]),
+            ("short", [0, 1, 2, 3, 4]),
+            ("short", [10, 20, 30, 40, 50]),
+            ("inverted-indices-test", [15, 5, 10, 2, 20]),
+            ("αβγδεζηθικλμνξοπρστυφχψω", [2, 6, 10, 15, 20]),
         ];
 
-        let tokens = tokio::task::spawn_blocking(move || {
-            let mut wasm = Wasm::new();
-            wasm.init(&wasm_bytes)?;
-            let access_token = Self::token(
-                &mut wasm,
-                TokenOptions {
-                    token: &access_token,
-                    salts,
-                    is_refresh_token: false,
-                },
-            )?;
-            let refresh_token = Self::token(
-                &mut wasm,
-                TokenOptions {
-                    token: &refresh_token,
-                    salts,
-                    is_refresh_token: true,
-                },
-            )?;
-            Ok::<_, WasmError>((access_token, refresh_token))
-        })
-        .await
-        .map_err(|error| {
-            crate::ClientError::Wasm(WasmError::Function {
-                function: "wasm worker".to_owned(),
-                message: error.to_string(),
-            })
-        })??;
-
-        Ok(tokens)
-    }
-
-    /// Updates in-memory authentication state from a server response.
-    async fn save(&self, res: auth::AuthResponse, is_auth: bool) -> Result<(), crate::ClientError> {
-        let salts = [res.salt1, res.salt2, res.salt3, res.salt4, res.salt5];
-        let (access_token, refresh_token) = self.tokens(&res).await?;
-
-        let mut state = self.session.write().await;
-        state.access_token = access_token;
-        state.refresh_token = refresh_token;
-        state.salts = salts;
-
-        if is_auth {
-            state.proof_salts = salts;
+        for (token, cuts) in cases {
+            let fast = reconstruct_token_from_indices(token, cuts);
+            let expected = reference_reconstruct(token, cuts);
+            assert_eq!(fast.as_str(), expected, "mismatch for {token:?} {cuts:?}");
         }
-
-        state.timestamp = res.server_time;
-        state.is_display_active = res.is_display_active;
-        state.popup_doc_for = res.popup_doc_for;
-
-        Ok(())
     }
-
-    /// Performs the initial authentication flow and persists the resulting state.
-    ///
-    /// The order is significant: ensure the WebAssembly module is available, obtain the
-    /// proof response, reconstruct both tokens, request the market status used by the
-    /// existing initialization flow, and finally persist the updated state.
-    pub(crate) async fn authenticate(&self) -> Result<(), crate::ClientError> {
-        self.wasm_bytes().await?;
-
-        let proof = self.proof().await?;
-        self.save(proof, true).await?;
-
-        let v = self
-            .request_json(crate::client::transport::RequestOptions {
-                method: reqkit::Method::GET,
-                path: "/api/nots/nepse-data/market-open",
-                body: None,
-                referer: None,
-            })
-            .await?;
-
-        let market: crate::models::market::MarketOpen = serde_json::from_value(v)?;
-        let seed_index = usize::try_from(market.id)
-            .ok()
-            .filter(|&idx| idx < POST_CODE_SEEDS.len())
-            .ok_or(crate::ClientError::InvalidVerificationSeed(market.id))?;
-        let state = {
-            let mut state = self.session.write().await;
-            state.verification_seed_index = seed_index;
-            state.clone()
-        };
-        self.persist.save(&state)?;
-
-        Ok(())
-    }
-
-    /// Refreshes the current session with its stored refresh token.
-    ///
-    /// Callers coordinate this operation through the shared authentication lock. The response tokens are
-    /// computed before updating shared state, then the resulting state snapshot is saved.
-    pub(crate) async fn refresh(&self, referer: Option<&str>) -> Result<(), crate::ClientError> {
-        let refresh_token = self.session.read().await.refresh_token.clone();
-        if refresh_token.is_empty() {
-            return Err(crate::ClientError::MissingRefreshToken);
-        }
-        self.wasm_bytes().await?;
-
-        let v = self
-            .request_json(crate::client::transport::RequestOptions {
-                method: reqkit::Method::POST,
-                path: "/api/authenticate/refresh-token",
-                body: Some(serde_json::json!({"refreshToken": refresh_token}).to_string()),
-                referer,
-            })
-            .await?;
-
-        let auth_resp: crate::models::auth::AuthResponse = serde_json::from_value(v)?;
-        self.save(auth_resp, false).await?;
-        let state = self.session.read().await.clone();
-        self.persist.save(&state)?;
-        Ok(())
-    }
-
-    /// Computes the verification value required by the data-query POST endpoints.
-    ///
-    /// Combines the current local day of the month, `POST_CODE_SEEDS[verification_seed_index]`,
-    /// and a salt pair from `proof_salts` to match the server's expected payload `id`.
-    pub(crate) async fn post_verification_code(
-        &self,
-        mode: PostVerificationMode,
-    ) -> Result<i32, crate::ClientError> {
-        let day = i32::from(crate::client::date::CivilDate::today_local().day());
-        let session = self.session.read().await;
-        compute_post_verification_code(
-            session.verification_seed_index,
-            day,
-            session.proof_salts,
-            mode,
-        )
-    }
-
-    /// Ensures the client has an access token, running initial authentication once when needed.
-    ///
-    /// The fast path only reads the current token. If it is absent, callers serialize on
-    /// the authentication mutex and check again after acquiring it, ensuring concurrent
-    /// initial requests do not each run the full authentication flow.
-    pub(crate) async fn ensure_authenticated(&self) -> Result<(), crate::ClientError> {
-        if !self.session.read().await.access_token.is_empty() {
-            return Ok(());
-        }
-
-        let _auth_guard = self.authentication_lock.lock().await;
-        if self.session.read().await.access_token.is_empty() {
-            self.authenticate().await?;
-        }
-
-        Ok(())
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
 
     #[test]
     fn post_verification_code_branches_standard_and_graph() {

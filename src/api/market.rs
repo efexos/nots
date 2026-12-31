@@ -2,6 +2,7 @@
 
 use crate::{
     Client, ClientError,
+    api::PathQueryBuilder,
     client::transport::PostVerificationMode,
     models::market::{
         IndexGraphResponse, IndexSnapshotResponse, MarketOpen, MarketSummaryHistoryResponse,
@@ -10,20 +11,11 @@ use crate::{
     },
 };
 
-/// Builds a top-ten ranking endpoint path with the `all` query flag.
-fn ranking_path(ranking: &str, include_all: bool) -> String {
-    format!(
-        "/api/nots/top-ten/{ranking}?all={}",
-        if include_all { "true" } else { "false" }
-    )
-}
-
 /// Builds the sectorwise summary path, optionally filtering by a `YYYY-MM-DD` business date.
 fn sector_summary_path(business_date: Option<&str>) -> String {
-    match business_date {
-        Some(date) => format!("/api/nots/sectorwise?businessDate={date}"),
-        None => "/api/nots/sectorwise".to_owned(),
-    }
+    let mut qb = PathQueryBuilder::new("/api/nots/sectorwise", 28);
+    qb.push_opt_encoded("businessDate", business_date);
+    qb.finish()
 }
 
 /// Builds the index graph endpoint path for an index or sub-index `index_id`.
@@ -66,16 +58,24 @@ impl Client {
         &self,
         include_all: bool,
     ) -> Result<TopTurnoverResponse, ClientError> {
-        self.get(&ranking_path("turnover", include_all), Some("/"))
-            .await
+        let path = if include_all {
+            "/api/nots/top-ten/turnover?all=true"
+        } else {
+            "/api/nots/top-ten/turnover?all=false"
+        };
+        self.get(path, Some("/")).await
     }
 
     /// Returns the top securities by traded volume.
     ///
     /// Pass `include_all = true` to request the full ranking rather than the default top-ten slice.
     pub async fn top_volume(&self, include_all: bool) -> Result<TopVolumeResponse, ClientError> {
-        self.get(&ranking_path("trade", include_all), Some("/"))
-            .await
+        let path = if include_all {
+            "/api/nots/top-ten/trade?all=true"
+        } else {
+            "/api/nots/top-ten/trade?all=false"
+        };
+        self.get(path, Some("/")).await
     }
 
     /// Returns the top securities by transaction count.
@@ -85,24 +85,36 @@ impl Client {
         &self,
         include_all: bool,
     ) -> Result<TopTransactionResponse, ClientError> {
-        self.get(&ranking_path("transaction", include_all), Some("/"))
-            .await
+        let path = if include_all {
+            "/api/nots/top-ten/transaction?all=true"
+        } else {
+            "/api/nots/top-ten/transaction?all=false"
+        };
+        self.get(path, Some("/")).await
     }
 
     /// Returns the market's top price gainers.
     ///
     /// Pass `include_all = true` to request the full ranking rather than the default top-ten slice.
     pub async fn top_gainers(&self, include_all: bool) -> Result<TopGainersResponse, ClientError> {
-        self.get(&ranking_path("top-gainer", include_all), Some("/"))
-            .await
+        let path = if include_all {
+            "/api/nots/top-ten/top-gainer?all=true"
+        } else {
+            "/api/nots/top-ten/top-gainer?all=false"
+        };
+        self.get(path, Some("/")).await
     }
 
     /// Returns the market's top price losers.
     ///
     /// Pass `include_all = true` to request the full ranking rather than the default top-ten slice.
     pub async fn top_losers(&self, include_all: bool) -> Result<TopLosersResponse, ClientError> {
-        self.get(&ranking_path("top-loser", include_all), Some("/"))
-            .await
+        let path = if include_all {
+            "/api/nots/top-ten/top-loser?all=true"
+        } else {
+            "/api/nots/top-ten/top-loser?all=false"
+        };
+        self.get(path, Some("/")).await
     }
 
     /// Returns the current market summary metrics.
@@ -115,8 +127,8 @@ impl Client {
         &self,
         business_date: Option<&str>,
     ) -> Result<SectorSummaryResponse, ClientError> {
-        self.get(&sector_summary_path(business_date), Some("/sector-summary"))
-            .await
+        let path = sector_summary_path(business_date);
+        self.get(&path, Some("/sector-summary")).await
     }
 
     /// Returns historical market summaries.

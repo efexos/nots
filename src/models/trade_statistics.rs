@@ -1,6 +1,8 @@
 //! Daily trade-statistics response models.
 
-use serde::{Deserialize, Deserializer, Serialize};
+use std::fmt;
+
+use serde::{Deserialize, Deserializer, Serialize, de};
 
 /// Deserializes an integer field that may arrive as `null` into `0`.
 fn deserialize_null_u64<'de, D>(deserializer: D) -> Result<u64, D::Error>
@@ -10,25 +12,47 @@ where
     Ok(Option::<u64>::deserialize(deserializer)?.unwrap_or(0))
 }
 
-/// Deserializes a string or integer identifier that may arrive as `null` into a `String`.
+/// Deserializes a string, integer, or `null` identifier directly into a `String` without
+/// `#[serde(untagged)]` buffering overhead.
 fn deserialize_null_string<'de, D>(deserializer: D) -> Result<String, D::Error>
 where
     D: Deserializer<'de>,
 {
-    #[derive(Deserialize)]
-    #[serde(untagged)]
-    enum StringOrNum {
-        Str(String),
-        Int(i64),
-        Uint(u64),
+    struct StringOrNumVisitor;
+
+    impl de::Visitor<'_> for StringOrNumVisitor {
+        type Value = String;
+
+        fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+            formatter.write_str("a string, integer, or null")
+        }
+
+        fn visit_none<E>(self) -> Result<Self::Value, E> {
+            Ok(String::new())
+        }
+
+        fn visit_unit<E>(self) -> Result<Self::Value, E> {
+            Ok(String::new())
+        }
+
+        fn visit_str<E>(self, v: &str) -> Result<Self::Value, E> {
+            Ok(v.to_owned())
+        }
+
+        fn visit_string<E>(self, v: String) -> Result<Self::Value, E> {
+            Ok(v)
+        }
+
+        fn visit_i64<E>(self, v: i64) -> Result<Self::Value, E> {
+            Ok(v.to_string())
+        }
+
+        fn visit_u64<E>(self, v: u64) -> Result<Self::Value, E> {
+            Ok(v.to_string())
+        }
     }
 
-    match Option::<StringOrNum>::deserialize(deserializer)? {
-        Some(StringOrNum::Str(s)) => Ok(s),
-        Some(StringOrNum::Int(i)) => Ok(i.to_string()),
-        Some(StringOrNum::Uint(u)) => Ok(u.to_string()),
-        None => Ok(String::new()),
-    }
+    deserializer.deserialize_any(StringOrNumVisitor)
 }
 
 /// Daily trading statistics for one security.
@@ -95,17 +119,26 @@ mod tests {
                 "percentageChange": 0.0,
                 "previousClose": 211.0,
                 "closePrice": 211.0
+            },
+            {
+                "securityId": null,
+                "securityName": null,
+                "symbol": null,
+                "indexId": null,
+                "totalTradeQuantity": null
             }
         ]"#;
 
         let stats: DailyTradeStatsResponse =
             serde_json::from_str(payload).expect("deserialize daily trade stats");
-        assert_eq!(stats.len(), 2);
+        assert_eq!(stats.len(), 3);
         assert_eq!(stats[0].symbol, "NABIL");
         assert_eq!(stats[0].close_price, None);
         assert_eq!(stats[0].percentage_change, None);
         assert_eq!(stats[0].total_trade_quantity, 0);
         assert_eq!(stats[1].security_id, "132");
         assert_eq!(stats[1].close_price, Some(211.0));
+        assert_eq!(stats[2].security_id, "");
+        assert_eq!(stats[2].index_id, 0);
     }
 }

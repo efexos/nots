@@ -2,20 +2,15 @@
 
 use crate::{
     Client, ClientError,
-    api::build_query,
+    api::PathQueryBuilder,
     models::news::{NewsResponse, NoticeResponse, PressReleaseResponse},
 };
 
 /// Builds the press-release listing path with an optional zero-based `page` parameter.
 fn press_release_page_path(page: Option<u32>) -> String {
-    let page = page.map(|page| page.to_string());
-    let query = build_query(&[("page", page.as_deref())]);
-
-    if query.is_empty() {
-        "/api/nots/news/press-release".to_owned()
-    } else {
-        format!("/api/nots/news/press-release?{query}")
-    }
+    let mut qb = PathQueryBuilder::new("/api/nots/news/press-release", 16);
+    qb.push_opt_display("page", page);
+    qb.finish()
 }
 
 impl Client {
@@ -35,14 +30,15 @@ impl Client {
         &self,
         page: Option<u32>,
     ) -> Result<PressReleaseResponse, ClientError> {
-        self.get(&press_release_page_path(page), Some("/press-releases"))
-            .await
+        let path = press_release_page_path(page);
+        self.get(&path, Some("/press-releases")).await
     }
 
     /// Downloads a press-release attachment from the `"WEB"` or `"NOTS"` source.
     ///
     /// Pass `"WEB"` with the notice file reference or `"NOTS"` with the encrypted attachment
-    /// identifier. Unsupported source identifiers return `Ok(None)` without issuing a request.
+    /// identifier (which is RFC 3986 percent-encoded automatically). Unsupported source
+    /// identifiers return `Ok(None)` without issuing a request.
     pub async fn download_press_release_attachment(
         &self,
         source: &str,
@@ -51,7 +47,12 @@ impl Client {
         let path = match source {
             "WEB" => format!("/api/nots/news/notice/fetchFiles/{attachment_reference}"),
             "NOTS" => {
-                format!("/api/nots/application/fetchFiles?encryptedId={attachment_reference}")
+                let mut qb = PathQueryBuilder::new(
+                    "/api/nots/application/fetchFiles",
+                    attachment_reference.len() + 16,
+                );
+                qb.push_encoded("encryptedId", attachment_reference);
+                qb.finish()
             }
             _ => return Ok(None),
         };

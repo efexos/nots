@@ -1,6 +1,8 @@
 //! Floorsheet records, pagination results, and query options.
 
-use serde::{Deserialize, Serialize};
+use std::fmt;
+
+use serde::{Deserialize, Serialize, de};
 
 use crate::models::pagination::PageResponse;
 
@@ -40,11 +42,64 @@ pub struct FloorsheetTrade {
     pub security_name: String,
 }
 
+/// Wrapper deserializing an integer or integral float directly into `u64` without buffering.
+struct WholeU64(u64);
+
+impl<'de> Deserialize<'de> for WholeU64 {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: de::Deserializer<'de>,
+    {
+        struct WholeU64Visitor;
+
+        impl de::Visitor<'_> for WholeU64Visitor {
+            type Value = WholeU64;
+
+            fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+                formatter.write_str("a non-negative whole number within u64 range")
+            }
+
+            fn visit_u64<E>(self, value: u64) -> Result<Self::Value, E> {
+                Ok(WholeU64(value))
+            }
+
+            fn visit_i64<E>(self, value: i64) -> Result<Self::Value, E>
+            where
+                E: de::Error,
+            {
+                u64::try_from(value)
+                    .map(WholeU64)
+                    .map_err(|_| E::custom("expected a non-negative whole number within u64 range"))
+            }
+
+            fn visit_f64<E>(self, value: f64) -> Result<Self::Value, E>
+            where
+                E: de::Error,
+            {
+                if value.is_finite()
+                    && value >= 0.0
+                    && value.fract() == 0.0
+                    && value < 18_446_744_073_709_551_616.0
+                {
+                    Ok(WholeU64(value as u64))
+                } else {
+                    Err(E::custom(
+                        "expected a non-negative whole number within u64 range",
+                    ))
+                }
+            }
+        }
+
+        deserializer.deserialize_any(WholeU64Visitor)
+    }
+}
+
 /// Summary and paginated trade rows returned by the floorsheet endpoint.
 ///
-/// The endpoint can return either this object or an empty JSON array. The custom
-/// deserializer maps an empty array to a zero-valued summary with an empty page.
-#[derive(Debug, Clone, Serialize)]
+/// The endpoint can return either this object or an empty JSON array. The custom streaming
+/// [`Deserialize`] implementation maps an empty array to a zero-valued summary with an empty
+/// page directly without intermediate AST buffering.
+#[derive(Debug, Clone, Default, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct FloorsheetResponse {
     /// Sum of contract amounts in the response.
@@ -60,101 +115,117 @@ pub struct FloorsheetResponse {
 impl<'de> Deserialize<'de> for FloorsheetResponse {
     fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
     where
-        D: serde::Deserializer<'de>,
+        D: de::Deserializer<'de>,
     {
-        fn deserialize_u64_from_number<'de, D>(deserializer: D) -> Result<u64, D::Error>
-        where
-            D: serde::Deserializer<'de>,
-        {
-            #[derive(Deserialize)]
-            #[serde(untagged)]
-            enum Number {
-                Integer(u64),
-                Float(f64),
-            }
-
-            match Number::deserialize(deserializer)? {
-                Number::Integer(value) => Ok(value),
-                Number::Float(value)
-                    if value.is_finite()
-                        && value >= 0.0
-                        && value.fract() == 0.0
-                        && value < 18_446_744_073_709_551_616.0 =>
-                {
-                    Ok(value as u64)
-                }
-                Number::Float(_) => Err(serde::de::Error::custom(
-                    "expected a non-negative whole number within u64 range",
-                )),
-            }
+        enum Field {
+            TotalAmount,
+            TotalQty,
+            Floorsheets,
+            TotalTrades,
+            Ignore,
         }
 
-        #[derive(Deserialize)]
-        #[serde(rename_all = "camelCase")]
-        struct ObjectResponse {
-            total_amount: f64,
-            #[serde(deserialize_with = "deserialize_u64_from_number")]
-            total_qty: u64,
-            floorsheets: PageResponse<FloorsheetTrade>,
-            #[serde(default)]
-            total_trades: u64,
-        }
-
-        struct EmptyArray;
-
-        impl<'de> Deserialize<'de> for EmptyArray {
+        impl<'de> Deserialize<'de> for Field {
             fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
             where
-                D: serde::Deserializer<'de>,
+                D: de::Deserializer<'de>,
             {
-                struct EmptyArrayVisitor;
+                struct FieldVisitor;
 
-                impl<'de> serde::de::Visitor<'de> for EmptyArrayVisitor {
-                    type Value = EmptyArray;
+                impl de::Visitor<'_> for FieldVisitor {
+                    type Value = Field;
 
-                    fn expecting(
-                        &self,
-                        formatter: &mut std::fmt::Formatter<'_>,
-                    ) -> std::fmt::Result {
-                        formatter.write_str("an empty array")
+                    fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+                        formatter.write_str("a floorsheet response field name")
                     }
 
-                    fn visit_seq<A>(self, mut seq: A) -> Result<Self::Value, A::Error>
-                    where
-                        A: serde::de::SeqAccess<'de>,
-                    {
-                        if seq.next_element::<serde::de::IgnoredAny>()?.is_some() {
-                            return Err(serde::de::Error::invalid_length(1, &self));
-                        }
-                        Ok(EmptyArray)
+                    fn visit_str<E>(self, value: &str) -> Result<Self::Value, E> {
+                        Ok(match value {
+                            "totalAmount" => Field::TotalAmount,
+                            "totalQty" => Field::TotalQty,
+                            "floorsheets" => Field::Floorsheets,
+                            "totalTrades" => Field::TotalTrades,
+                            _ => Field::Ignore,
+                        })
                     }
                 }
 
-                deserializer.deserialize_seq(EmptyArrayVisitor)
+                deserializer.deserialize_identifier(FieldVisitor)
             }
         }
 
-        #[derive(Deserialize)]
-        #[serde(untagged)]
-        enum Response {
-            Object(ObjectResponse),
-            Empty(EmptyArray),
+        struct ResponseVisitor;
+
+        impl<'de> de::Visitor<'de> for ResponseVisitor {
+            type Value = FloorsheetResponse;
+
+            fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+                formatter.write_str("a floorsheet response object or an empty array")
+            }
+
+            fn visit_seq<A>(self, mut seq: A) -> Result<Self::Value, A::Error>
+            where
+                A: de::SeqAccess<'de>,
+            {
+                if seq.next_element::<de::IgnoredAny>()?.is_some() {
+                    return Err(de::Error::invalid_length(1, &"an empty array"));
+                }
+                Ok(FloorsheetResponse::default())
+            }
+
+            fn visit_map<A>(self, mut map: A) -> Result<Self::Value, A::Error>
+            where
+                A: de::MapAccess<'de>,
+            {
+                let mut total_amount: Option<f64> = None;
+                let mut total_qty: Option<u64> = None;
+                let mut floorsheets: Option<PageResponse<FloorsheetTrade>> = None;
+                let mut total_trades: Option<u64> = None;
+
+                while let Some(key) = map.next_key::<Field>()? {
+                    match key {
+                        Field::TotalAmount => {
+                            if total_amount.is_some() {
+                                return Err(de::Error::duplicate_field("totalAmount"));
+                            }
+                            total_amount = Some(map.next_value()?);
+                        }
+                        Field::TotalQty => {
+                            if total_qty.is_some() {
+                                return Err(de::Error::duplicate_field("totalQty"));
+                            }
+                            total_qty = Some(map.next_value::<WholeU64>()?.0);
+                        }
+                        Field::Floorsheets => {
+                            if floorsheets.is_some() {
+                                return Err(de::Error::duplicate_field("floorsheets"));
+                            }
+                            floorsheets = Some(map.next_value()?);
+                        }
+                        Field::TotalTrades => {
+                            if total_trades.is_some() {
+                                return Err(de::Error::duplicate_field("totalTrades"));
+                            }
+                            total_trades = Some(map.next_value()?);
+                        }
+                        Field::Ignore => {
+                            let _ = map.next_value::<de::IgnoredAny>()?;
+                        }
+                    }
+                }
+
+                Ok(FloorsheetResponse {
+                    total_amount: total_amount
+                        .ok_or_else(|| de::Error::missing_field("totalAmount"))?,
+                    total_qty: total_qty.ok_or_else(|| de::Error::missing_field("totalQty"))?,
+                    floorsheets: floorsheets
+                        .ok_or_else(|| de::Error::missing_field("floorsheets"))?,
+                    total_trades: total_trades.unwrap_or(0),
+                })
+            }
         }
 
-        match Response::deserialize(deserializer)? {
-            Response::Object(response) => Ok(Self {
-                total_amount: response.total_amount,
-                total_qty: response.total_qty,
-                floorsheets: response.floorsheets,
-                total_trades: response.total_trades,
-            }),
-            Response::Empty(_) => Ok(Self {
-                total_amount: 0.0,
-                total_qty: 0,
-                floorsheets: PageResponse::default(),
-                total_trades: 0,
-            }),
-        }
+        deserializer.deserialize_any(ResponseVisitor)
     }
 }
 
@@ -282,7 +353,9 @@ mod tests {
     }
 
     #[test]
-    fn floorsheet_response_rejects_fractional_total_qty() {
+    fn floorsheet_response_rejects_non_empty_array_and_fractional_total_qty() {
+        assert!(serde_json::from_str::<FloorsheetResponse>("[1]").is_err());
+
         let json = r#"{
             "totalAmount": 100.0,
             "totalQty": 10.5,

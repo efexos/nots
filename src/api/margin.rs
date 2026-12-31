@@ -1,16 +1,22 @@
-//! Margin trading report queries and local downloads.
+//! Margin trading report queries and local atomic JSON downloads.
+
+use std::path::Path;
+use std::time::Duration;
+
+use tokio::task::JoinSet;
 
 use crate::{
     Client, ClientError,
     api::{
-        build_query,
-        download::{MAX_CONCURRENT_PAGE_REQUESTS, PageRequestPacer, retry_page_request},
+        PathQueryBuilder,
+        download::{PageRequestPacer, retry_page_request, write_json_entry},
     },
+    client::date::CivilDate,
     models::margin::{MarginTradeReport, MarginTradesReportResponse},
 };
-use crate::client::date::CivilDate;
-use std::{path::Path, time::Duration};
-use tokio::task::JoinSet;
+
+/// Estimated pretty-printed JSON size per margin trade record (bytes).
+const ESTIMATED_BYTES_PER_MARGIN_TRADE: usize = 256;
 
 /// Builds the margin trades report path from optional pagination and `YYYY-MM-DD` date filters.
 fn margin_trades_report_path(
@@ -18,19 +24,11 @@ fn margin_trades_report_path(
     size: Option<u32>,
     business_date: Option<&str>,
 ) -> String {
-    let page = page.map(|page| page.to_string());
-    let size = size.map(|size| size.to_string());
-    let query = build_query(&[
-        ("page", page.as_deref()),
-        ("size", size.as_deref()),
-        ("businessDate", business_date),
-    ]);
-
-    if query.is_empty() {
-        "/api/margin/trades-report".to_owned()
-    } else {
-        format!("/api/margin/trades-report?{query}")
-    }
+    let mut qb = PathQueryBuilder::new("/api/margin/trades-report", 48);
+    qb.push_opt_display("page", page);
+    qb.push_opt_display("size", size);
+    qb.push_opt_encoded("businessDate", business_date);
+    qb.finish()
 }
 
 impl Client {
@@ -43,22 +41,23 @@ impl Client {
         size: Option<u32>,
         business_date: Option<&str>,
     ) -> Result<MarginTradesReportResponse, ClientError> {
-        let response: serde_json::Value = self
-            .get(
-                &margin_trades_report_path(page, size, business_date),
-                Some("/margin-trades"),
-            )
-            .await?;
-
-        match response {
-            serde_json::Value::Array(items) if items.is_empty() => {
-                Ok(MarginTradesReportResponse::default())
-            }
-            response => Ok(serde_json::from_value(response)?),
-        }
+        self.margin_trades_report_with_timeout(page, size, business_date, None)
+            .await
     }
 
-    /// Downloads all margin trade report rows for the current business date into a date-named JSON file.
+    async fn margin_trades_report_with_timeout(
+        &self,
+        page: Option<u32>,
+        size: Option<u32>,
+        business_date: Option<&str>,
+        timeout: Option<Duration>,
+    ) -> Result<MarginTradesReportResponse, ClientError> {
+        let path = margin_trades_report_path(page, size, business_date);
+        self.get_or_empty_array(&path, Some("/margin-trades"), timeout)
+            .await
+    }
+
+    /// Downloads all margin trade report rows for the current business date into an atomic `<business_date>.json` file.
     ///
     /// The file uses the date in the first returned record. If the service returns no records,
     /// the empty result is saved using the local current date.
@@ -66,22 +65,20 @@ impl Client {
         &self,
         directory: impl AsRef<Path>,
     ) -> Result<(), ClientError> {
-        let trades = self.fetch_all_margin_trades_for_date(None).await?;
+        let pacer = PageRequestPacer::new(self.pagination_config().request_interval);
+        let trades = self.fetch_all_margin_trades_for_date(None, &pacer).await?;
 
         let date = trades
             .first()
             .map(|trade| trade.business_date.clone())
             .unwrap_or_else(|| CivilDate::today_local().to_string());
-        let directory = directory.as_ref();
-        tokio::fs::create_dir_all(directory).await?;
-        let file_path = directory.join(format!("{date}.json"));
-        let content = serde_json::to_vec_pretty(&trades)?;
-        tokio::fs::write(file_path, content).await?;
-
-        Ok(())
+        let estimated = trades
+            .len()
+            .saturating_mul(ESTIMATED_BYTES_PER_MARGIN_TRADE);
+        write_json_entry(directory.as_ref(), date, trades, estimated).await
     }
 
-    /// Downloads all margin trade report rows for a specific `YYYY-MM-DD` business date into a date-named JSON file.
+    /// Downloads all margin trade report rows for a specific `YYYY-MM-DD` business date into an atomic `<business_date>.json` file.
     ///
     /// Uses the business date from the first returned record, or falls back to the requested
     /// `date` when the response is empty.
@@ -90,26 +87,25 @@ impl Client {
         date: &str,
         directory: impl AsRef<Path>,
     ) -> Result<(), ClientError> {
-        let trades = self.fetch_all_margin_trades_for_date(Some(date)).await?;
+        let pacer = PageRequestPacer::new(self.pagination_config().request_interval);
+        let trades = self
+            .fetch_all_margin_trades_for_date(Some(date), &pacer)
+            .await?;
 
-        let date = trades
+        let resolved_date = trades
             .first()
-            .map(|trade| trade.business_date.as_str())
-            .unwrap_or(date);
-        let directory = directory.as_ref();
-        tokio::fs::create_dir_all(directory).await?;
-        let file_path = directory.join(format!("{date}.json"));
-        let content = serde_json::to_vec_pretty(&trades)?;
-        tokio::fs::write(file_path, content).await?;
-
-        Ok(())
+            .map(|trade| trade.business_date.clone())
+            .unwrap_or_else(|| date.to_owned());
+        let estimated = trades
+            .len()
+            .saturating_mul(ESTIMATED_BYTES_PER_MARGIN_TRADE);
+        write_json_entry(directory.as_ref(), resolved_date, trades, estimated).await
     }
 
-    /// Downloads recent margin trade reports into date-named JSON files.
+    /// Downloads recent margin trade reports into atomic date-named JSON files.
     ///
-    /// The method starts with the latest available business date and walks backward until
-    /// it encounters twenty consecutive dates with no data. A short delay is retained
-    /// between business-date requests to avoid an aggressive request burst.
+    /// Starts with the latest available business date and walks backward until twenty
+    /// consecutive dates return no data, sharing one request pacer across all dates.
     pub async fn download_margin_trades_history(
         &self,
         directory: impl AsRef<Path>,
@@ -117,31 +113,37 @@ impl Client {
         const EMPTY_DATES_TO_STOP: u8 = 20;
 
         let directory = directory.as_ref();
-        tokio::fs::create_dir_all(directory).await?;
+        let pacer = PageRequestPacer::new(self.pagination_config().request_interval);
 
-        let latest_trades = self.fetch_all_margin_trades_for_date(None).await?;
+        let latest_trades = self.fetch_all_margin_trades_for_date(None, &pacer).await?;
         let mut date = if let Some(latest_business_date) =
-            latest_trades.first().map(|trade| &trade.business_date)
+            latest_trades.first().map(|trade| trade.business_date.clone())
         {
-            let file_path = directory.join(format!("{latest_business_date}.json"));
-            let content = serde_json::to_vec_pretty(&latest_trades)?;
-            tokio::fs::write(file_path, content).await?;
+            let trade_count = latest_trades.len();
+            let estimated = trade_count.saturating_mul(ESTIMATED_BYTES_PER_MARGIN_TRADE);
+            let next_date = CivilDate::parse(&latest_business_date)?.prev_day()?;
+            write_json_entry(
+                directory,
+                latest_business_date.clone(),
+                latest_trades,
+                estimated,
+            )
+            .await?;
             tracing::info!(
                 date = %latest_business_date,
-                trade_count = latest_trades.len(),
+                trade_count,
                 "saved margin trades"
             );
-            CivilDate::parse(latest_business_date)?.prev_day()?
+            next_date
         } else {
             return Ok(());
         };
         let mut consecutive_empty_dates = 0;
 
         while consecutive_empty_dates < EMPTY_DATES_TO_STOP {
-            tokio::time::sleep(Duration::from_millis(100)).await;
             let date_string = date.to_string();
             let trades = self
-                .fetch_all_margin_trades_for_date(Some(&date_string))
+                .fetch_all_margin_trades_for_date(Some(&date_string), &pacer)
                 .await?;
 
             if trades.is_empty() {
@@ -154,12 +156,12 @@ impl Client {
                 );
             } else {
                 consecutive_empty_dates = 0;
-                let file_path = directory.join(format!("{date_string}.json"));
-                let content = serde_json::to_vec_pretty(&trades)?;
-                tokio::fs::write(file_path, content).await?;
+                let trade_count = trades.len();
+                let estimated = trade_count.saturating_mul(ESTIMATED_BYTES_PER_MARGIN_TRADE);
+                write_json_entry(directory, date_string.clone(), trades, estimated).await?;
                 tracing::info!(
                     date = %date_string,
-                    trade_count = trades.len(),
+                    trade_count,
                     "saved margin trades"
                 );
             }
@@ -170,24 +172,40 @@ impl Client {
         Ok(())
     }
 
-    /// Fetches all pages for one business date, preserving page order.
-    ///
-    /// The first page reveals the total page count. Remaining pages are fetched concurrently,
-    /// with no more than [`MAX_CONCURRENT_PAGE_REQUESTS`] requests in flight at a time.
+    /// Fetches all pages for one business date, preserving page order, with retries and pacing
+    /// applied to every page including the first.
     async fn fetch_all_margin_trades_for_date(
         &self,
         business_date: Option<&str>,
+        pacer: &PageRequestPacer,
     ) -> Result<Vec<MarginTradeReport>, ClientError> {
-        let first_page = self
-            .margin_trades_report(None, Some(500), business_date)
+        let cfg = self.pagination_config();
+        let owned_date = business_date.map(str::to_owned);
+
+        let first_page =
+            retry_page_request("margin trades", 1, pacer.clone(), cfg.page_timeout, || {
+                let client = self.clone();
+                let business_date = owned_date.clone();
+                let timeout = cfg.page_timeout;
+                async move {
+                    client
+                        .margin_trades_report_with_timeout(
+                            None,
+                            Some(500),
+                            business_date.as_deref(),
+                            Some(timeout),
+                        )
+                        .await
+                }
+            })
             .await?;
 
         let total_pages = first_page.page.total_pages;
-        let mut trades = first_page.page.content;
-        let mut next_page = 1;
-        let mut pending = JoinSet::new();
-        let pacer = PageRequestPacer::new();
-        let mut page_results = Vec::with_capacity(total_pages.saturating_sub(1) as usize);
+        let mut trades = Vec::with_capacity(
+            usize::try_from(first_page.page.total_elements)
+                .unwrap_or(first_page.page.content.len()),
+        );
+        trades.extend(first_page.page.content);
 
         tracing::debug!(
             page = 1,
@@ -195,27 +213,38 @@ impl Client {
             "downloaded margin trades page"
         );
 
+        if total_pages <= 1 {
+            return Ok(trades);
+        }
+
+        let mut next_page = 1;
+        let mut pending = JoinSet::new();
+        let mut page_results = Vec::with_capacity((total_pages - 1) as usize);
+
         while next_page < total_pages || !pending.is_empty() {
-            while next_page < total_pages && pending.len() < MAX_CONCURRENT_PAGE_REQUESTS {
+            while next_page < total_pages && pending.len() < cfg.max_concurrent_pages {
                 let page = next_page;
                 let client = self.clone();
-                let business_date = business_date.map(str::to_owned);
+                let business_date = owned_date.clone();
                 let pacer = pacer.clone();
+                let timeout = cfg.page_timeout;
                 pending.spawn(async move {
-                    let response = retry_page_request("margin trades", page + 1, pacer, || {
-                        let client = client.clone();
-                        let business_date = business_date.clone();
-                        async move {
-                            client
-                                .margin_trades_report(
-                                    Some(page),
-                                    Some(500),
-                                    business_date.as_deref(),
-                                )
-                                .await
-                        }
-                    })
-                    .await;
+                    let response =
+                        retry_page_request("margin trades", page + 1, pacer, timeout, || {
+                            let client = client.clone();
+                            let business_date = business_date.clone();
+                            async move {
+                                client
+                                    .margin_trades_report_with_timeout(
+                                        Some(page),
+                                        Some(500),
+                                        business_date.as_deref(),
+                                        Some(timeout),
+                                    )
+                                    .await
+                            }
+                        })
+                        .await;
                     (page, response)
                 });
                 next_page += 1;

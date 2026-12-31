@@ -16,6 +16,19 @@ impl fmt::Display for DateError {
 
 impl Error for DateError {}
 
+/// Parses an exact-width sequence of ASCII decimal digits without UTF-8 slicing or sign acceptance.
+#[inline]
+fn parse_ascii_digits(bytes: &[u8]) -> Option<u32> {
+    let mut value = 0u32;
+    for &b in bytes {
+        if !b.is_ascii_digit() {
+            return None;
+        }
+        value = value * 10 + u32::from(b - b'0');
+    }
+    Some(value)
+}
+
 /// A Gregorian calendar date (`YYYY-MM-DD`) without time-of-day or timezone.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub(crate) struct CivilDate {
@@ -48,15 +61,15 @@ impl CivilDate {
             return Err(DateError(format!("invalid YYYY-MM-DD date: {s}")));
         }
 
-        let year: i32 = s[0..4]
-            .parse()
-            .map_err(|_| DateError(format!("invalid year in date: {s}")))?;
-        let month: u8 = s[5..7]
-            .parse()
-            .map_err(|_| DateError(format!("invalid month in date: {s}")))?;
-        let day: u8 = s[8..10]
-            .parse()
-            .map_err(|_| DateError(format!("invalid day in date: {s}")))?;
+        let year = parse_ascii_digits(&bytes[0..4])
+            .ok_or_else(|| DateError(format!("invalid year in date: {s}")))?
+            as i32;
+        let month = parse_ascii_digits(&bytes[5..7])
+            .ok_or_else(|| DateError(format!("invalid month in date: {s}")))?
+            as u8;
+        let day = parse_ascii_digits(&bytes[8..10])
+            .ok_or_else(|| DateError(format!("invalid day in date: {s}")))?
+            as u8;
 
         if !(1..=12).contains(&month) {
             return Err(DateError(format!("month out of range in date: {s}")));
@@ -230,7 +243,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn parse_and_prev_day_handle_leap_and_year_boundaries() {
+    fn parse_and_prev_day_handle_leap_year_and_invalid_inputs() {
         let leap = CivilDate::parse("2024-03-01").unwrap();
         assert_eq!(leap.prev_day().unwrap().to_string(), "2024-02-29");
 
@@ -242,6 +255,8 @@ mod tests {
 
         assert!(CivilDate::parse("2023-02-29").is_err());
         assert!(CivilDate::parse("2026-13-01").is_err());
+        assert!(CivilDate::parse("2026-+1-01").is_err());
+        assert!(CivilDate::parse("2026-é-01").is_err());
         assert!(CivilDate::parse("bad-date").is_err());
     }
 

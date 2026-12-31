@@ -1,9 +1,9 @@
 //! Unofficial asynchronous Rust client for Nepal Stock Exchange (NEPSE) market data and notices.
 //!
-//! The public surface consists of [`Client`], its typed endpoint methods, [`ClientError`],
-//! [`WasmError`], and the response types in [`models`]. [`Client`] clones share authentication
-//! state, the cached WebAssembly module, and the underlying HTTPS connection pool, allowing
-//! concurrent requests without repeating initial authentication.
+//! The public surface consists of [`Client`], [`ClientBuilder`], typed endpoint methods,
+//! [`ClientError`], [`WasmError`], [`DateError`], and the response models in [`models`].
+//! [`Client`] clones share a single `Arc`-backed session cache, authentication gate,
+//! precompiled WebAssembly module, encrypted persistence handle, and pooled HTTPS transport.
 //!
 //! # Disclaimer
 //!
@@ -11,12 +11,22 @@
 //! purposes**. It is **not affiliated with, endorsed by, sponsored by, or connected to Nepal Stock
 //! Exchange Limited (NEPSE)** or any related entity.
 //!
+//! # Security & Session Persistence
+//!
+//! Session credentials (`access_token` and `refresh_token`) are kept in zeroized, redacted
+//! [`keycrypt::SecretString`] containers and persisted via [`persistx`] (`PXF2` integrity framing,
+//! advisory file locking, rotating backups, and `0o600` permissions) encrypted with AES-256-GCM
+//! via [`keycrypt::Vault`] backed by the OS keychain (when the default `keychain` feature is
+//! enabled). Headless environments can supply an explicit [`Key`] via
+//! [`ClientBuilder::encryption_key`] or opt into [`ClientBuilder::ephemeral`] in-memory sessions.
+//!
 //! # TLS Certificates
 //!
 //! The upstream server currently presents only its leaf TLS certificate without sending its
 //! intermediate CA certificate (`GeoTrust TLS RSA CA G1`). Because `nots` uses strict OS-verified
 //! TLS, platforms or environments that do not resolve missing intermediates via AIA may require
-//! installing the bundled intermediate certificate from the repository's `certs/` directory.
+//! installing the bundled intermediate certificate from the repository's `certs/` directory, or
+//! supplying a custom [`TlsConfig`] via [`ClientBuilder::tls_config`].
 //! See the crate `README.md` for platform-specific installation instructions.
 //!
 //! # Quick Start
@@ -33,10 +43,17 @@
 //! }
 //! ```
 
+#![warn(missing_docs)]
+
 mod api;
 mod client;
 
 /// Typed request and response models used by the exchange API.
 pub mod models;
 
-pub use client::{Client, ClientError, DateError, WasmError};
+pub use client::{Client, ClientBuilder, ClientError, DateError, WasmError};
+
+// Re-export key configuration types used by `ClientBuilder`.
+pub use keycrypt::Key;
+pub use reqkit::{HttpHook, HttpProtocol, TlsConfig};
+pub use ua::{GeneratedUa, Preset};

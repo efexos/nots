@@ -1,32 +1,115 @@
-//! HTTP request construction, authentication, and response decoding.
+//! HTTP request construction, authentication coordination, and zero-copy JSON decoding.
 //!
-//! This module snapshots credentials before sending a request and never holds the state
-//! lock across network I/O. Normal requests can therefore overlap. The authentication
-//! mutex is acquired only for lazy initial authentication and `401` recovery; requests
-//! whose credentials were refreshed by another task reuse the new token instead of
-//! starting another refresh flow.
+//! Static browser and exchange headers are installed once on the underlying [`reqkit::HttpClient`]
+//! via [`reqkit::HttpClientBuilder::default_headers`]. Each authenticated request performs a single
+//! nanosecond synchronous read-lock snapshot of the precomputed sensitive `Authorization` header
+//! (zero heap allocations) and POST verification inputs, then deserializes responses directly
+//! from wire bytes into the target type without intermediate `serde_json::Value` trees.
+
+use std::time::Duration;
 
 use reqkit::{
-    HeaderMap, HeaderName, HeaderValue, Method,
-    header::{
-        ACCEPT, ACCEPT_ENCODING, ACCEPT_LANGUAGE, CONTENT_LENGTH, CONTENT_TYPE, HOST, ORIGIN,
-        REFERER,
-    },
+    Bytes, HeaderValue, HttpError, HttpHook, HttpRequest, HttpResponse, Method, RequestInfo,
+    ResponseInfo, StatusCode,
+    header::{ACCEPT, AUTHORIZATION, CONTENT_TYPE, ORIGIN, REFERER},
 };
 use serde::de::DeserializeOwned;
-use serde_json::{Value, from_slice};
 
 use crate::ClientError;
 pub(crate) use crate::client::auth::PostVerificationMode;
+use crate::client::session::AuthSnapshot;
 
-/// Values used to construct the headers for a service request.
-pub(crate) struct HeaderOptions<'a> {
-    /// Value for the `Accept` header.
-    pub(crate) accept: &'a str,
-    /// Optional relative path appended to `https://{HOST}` for the `Referer` header.
-    pub(crate) referer: Option<&'a str>,
-    /// Additional header name/value pairs inserted after the defaults.
-    pub(crate) extra_headers: &'a [(String, String)],
+/// Static `Origin` header value sent on POST requests.
+const ORIGIN_VALUE: HeaderValue = HeaderValue::from_static("https://nepalstock.com");
+/// Static `Accept: */*` value used for binary downloads (`css.wasm`, press-release attachments).
+const ACCEPT_ANY: HeaderValue = HeaderValue::from_static("*/*");
+/// Static `Content-Type: application/json` value for POST payloads.
+const CONTENT_TYPE_JSON: HeaderValue = HeaderValue::from_static("application/json");
+
+/// Lightweight [`reqkit::HttpHook`] emitting structured `tracing` events without allocations.
+pub(crate) struct TracingHttpHook;
+
+impl HttpHook for TracingHttpHook {
+    fn on_request(&self, info: &RequestInfo<'_>) {
+        tracing::trace!(
+            method = %info.method,
+            uri = %info.uri,
+            body_len = info.body_len,
+            attempt = info.attempt,
+            "sending HTTPS request"
+        );
+    }
+
+    fn on_response(&self, info: &ResponseInfo<'_>) {
+        tracing::trace!(
+            method = %info.method,
+            uri = %info.uri,
+            status = info.status.as_u16(),
+            version = ?info.version,
+            body_len = info.body_len,
+            elapsed_ms = info.elapsed.as_millis(),
+            attempt = info.attempt,
+            "received HTTPS response"
+        );
+    }
+
+    fn on_error(&self, info: &RequestInfo<'_>, err: &HttpError, elapsed: Duration) {
+        tracing::debug!(
+            method = %info.method,
+            uri = %info.uri,
+            error = %err,
+            elapsed_ms = elapsed.as_millis(),
+            attempt = info.attempt,
+            "HTTPS request failed"
+        );
+    }
+}
+
+/// Resolves an optional relative `referer` path into an override [`HeaderValue`].
+///
+/// Returns `None` for `None` or `Some("/")` because `https://nepalstock.com/` is already installed
+/// as a client-wide default header on the [`reqkit::HttpClient`]. Known static paths return static
+/// zero-allocation [`HeaderValue`]s.
+fn referer_override(referer: Option<&str>) -> Option<HeaderValue> {
+    match referer {
+        None | Some("/") => None,
+        Some("/today-price") => Some(HeaderValue::from_static(
+            "https://nepalstock.com/today-price",
+        )),
+        Some("/floor-sheet") => Some(HeaderValue::from_static(
+            "https://nepalstock.com/floor-sheet",
+        )),
+        Some("/indices") => Some(HeaderValue::from_static("https://nepalstock.com/indices")),
+        Some("/margin-trades") => Some(HeaderValue::from_static(
+            "https://nepalstock.com/margin-trades",
+        )),
+        Some("/sector-summary") => Some(HeaderValue::from_static(
+            "https://nepalstock.com/sector-summary",
+        )),
+        Some("/market-summary-history") => Some(HeaderValue::from_static(
+            "https://nepalstock.com/market-summary-history",
+        )),
+        Some("/press-releases") => Some(HeaderValue::from_static(
+            "https://nepalstock.com/press-releases",
+        )),
+        Some(path) => {
+            let mut full = String::with_capacity("https://".len() + crate::client::HOST.len() + path.len());
+            full.push_str("https://");
+            full.push_str(crate::client::HOST);
+            full.push_str(path);
+            HeaderValue::from_str(&full).ok()
+        }
+    }
+}
+
+/// Checks in O(1) with zero allocations whether `body` is an empty JSON array (`[]`).
+#[inline]
+pub(crate) fn is_empty_json_array(body: &[u8]) -> bool {
+    let trimmed = body.trim_ascii();
+    trimmed
+        .strip_prefix(b"[")
+        .and_then(|rest| rest.strip_suffix(b"]"))
+        .is_some_and(|inner| inner.trim_ascii().is_empty())
 }
 
 /// Parameters for a single request to the service.
@@ -36,186 +119,162 @@ pub(crate) struct RequestOptions<'a> {
     pub(crate) path: &'a str,
     /// HTTP method for the request.
     pub(crate) method: Method,
-    /// Optional relative path used for the `Referer` header.
+    /// Optional relative path used to override the default `Referer` header.
     pub(crate) referer: Option<&'a str>,
-    /// Optional JSON request body string (also adds `Content-Type` and `Origin` headers).
-    pub(crate) body: Option<String>,
+    /// Optional pre-encoded JSON request body (also adds `Content-Type` and `Origin` headers).
+    pub(crate) body: Option<Bytes>,
+    /// Optional per-request timeout override passed directly to `reqkit`.
+    pub(crate) timeout: Option<Duration>,
+}
+
+/// Formats a compact body preview (at most 200 Unicode characters from the first 512 bytes)
+/// lazily on JSON decode failures.
+pub(crate) fn error_body_preview(body: &[u8]) -> String {
+    let sample = &body[..body.len().min(512)];
+    String::from_utf8_lossy(sample)
+        .trim()
+        .chars()
+        .take(200)
+        .collect()
+}
+
+/// Deserializes a non-empty JSON [`HttpResponse`] directly into `T` in a single pass.
+pub(crate) fn decode_json_response<T: DeserializeOwned>(
+    response: &HttpResponse,
+) -> Result<T, ClientError> {
+    let body = response.bytes();
+    if body.is_empty() {
+        return Err(ClientError::EmptyResponseBody);
+    }
+
+    serde_json::from_slice(body).map_err(|error| {
+        let content_type = response.content_type().unwrap_or("unknown");
+        let preview = error_body_preview(body);
+        HttpError::Json(format!(
+            "non-JSON response: {error} (status={}, content_type={content_type}, body={preview})",
+            response.status_u16()
+        ))
+        .into()
+    })
+}
+
+/// Deserializes a JSON [`HttpResponse`] into `T`, returning `T::default()` when the server
+/// replies with an empty JSON array `[]` instead of a page object.
+fn decode_json_or_empty_array<T: DeserializeOwned + Default>(
+    response: &HttpResponse,
+) -> Result<T, ClientError> {
+    let body = response.bytes();
+    if body.is_empty() {
+        return Err(ClientError::EmptyResponseBody);
+    }
+    if is_empty_json_array(body) {
+        return Ok(T::default());
+    }
+    decode_json_response(response)
 }
 
 impl crate::Client {
-    /// Builds the default service headers and enforces emulated browser headers.
-    pub(crate) fn build_headers(&self, options: HeaderOptions<'_>) -> reqkit::HeaderMap {
-        let mut headers = HeaderMap::new();
-
-        if let Ok(accept) = HeaderValue::from_str(options.accept) {
-            headers.insert(ACCEPT, accept);
-        }
-        headers.insert(ACCEPT_ENCODING, HeaderValue::from_static("gzip"));
-        headers.insert(
-            ACCEPT_LANGUAGE,
-            HeaderValue::from_static("en-GB,en-US;q=0.9,en;q=0.8"),
-        );
-        headers.insert(HOST, HeaderValue::from_static(crate::client::HOST));
-        let referer = match options.referer {
-            Some(r) => format!("https://{}{}", crate::client::HOST, r),
-            None => format!("https://{}/", crate::client::HOST),
-        };
-        if let Ok(referer) = HeaderValue::from_str(&referer) {
-            headers.insert(REFERER, referer);
-        }
-
-        for (k, v) in options.extra_headers {
-            if let (Ok(name), Ok(val)) = (k.parse::<HeaderName>(), v.parse::<HeaderValue>()) {
-                headers.insert(name, val);
-            }
-        }
-
-        self.browser.apply_headers(&mut headers);
-        headers
-    }
-
-    /// Sends one authenticated request and decodes a successful, non-empty JSON response.
-    pub(crate) async fn request_json(
+    /// Sends one direct request using the currently cached access token and decodes JSON into `T`.
+    ///
+    /// Used inside `authenticate()` and `refresh()` while the caller already holds the
+    /// authentication mutex.
+    pub(crate) async fn request_json_direct<T: DeserializeOwned>(
         &self,
         options: RequestOptions<'_>,
-    ) -> Result<Value, ClientError> {
-        let access_token = self.session.read().await.access_token.clone();
-        let (status, headers, body) = self.send_with_token(options, &access_token, true).await?;
-        Self::decode_json_response(status, &headers, &body)
+    ) -> Result<T, ClientError> {
+        let auth_header = self.read_session().auth_header();
+        let response = self.send_with_auth(options, auth_header, true).await?;
+        decode_json_response(&response)
     }
 
-    /// Sends a request with a token snapshot, optionally decoding compressed response bytes.
-    async fn send_with_token(
+    /// Sends one request with a precomputed optional authorization header.
+    async fn send_with_auth(
         &self,
         options: RequestOptions<'_>,
-        access_token: &str,
+        auth_header: Option<HeaderValue>,
         decode_body: bool,
-    ) -> Result<(u16, HeaderMap, reqkit::Bytes), ClientError> {
-        let mut extras: Vec<(String, String)> = Vec::new();
-        if !access_token.is_empty() {
-            extras.push((
-                "Authorization".to_string(),
-                format!("Salter {access_token}"),
-            ));
+    ) -> Result<HttpResponse, ClientError> {
+        let mut req = HttpRequest::new(options.method, options.path);
+
+        if let Some(auth) = auth_header {
+            req = req.header_typed(AUTHORIZATION, auth);
+        }
+        if let Some(referer) = referer_override(options.referer) {
+            req = req.header_typed(REFERER, referer);
+        }
+        if !decode_body {
+            req = req.header_typed(ACCEPT, ACCEPT_ANY);
+        }
+        if let Some(body) = options.body {
+            req = req
+                .header_typed(CONTENT_TYPE, CONTENT_TYPE_JSON)
+                .header_typed(ORIGIN, ORIGIN_VALUE)
+                .bytes(body);
+        }
+        if let Some(timeout) = options.timeout {
+            req = req.timeout(timeout);
         }
 
-        let mut headers = self.build_headers(HeaderOptions {
-            accept: if decode_body {
-                "application/json, text/plain, */*"
-            } else {
-                "*/*"
-            },
-            referer: options.referer,
-            extra_headers: &extras,
-        });
-
-        let body = match &options.body {
-            Some(body) => {
-                headers.insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
-                headers.insert(CONTENT_LENGTH, HeaderValue::from(body.len()));
-                if let Ok(origin) =
-                    HeaderValue::from_str(&format!("https://{}", crate::client::HOST))
-                {
-                    headers.insert(ORIGIN, origin);
-                }
-                reqkit::Bytes::from(body.clone())
-            }
-            None => reqkit::Bytes::new(),
-        };
-        let request = reqkit::HttpRequest {
-            method: options.method,
-            path: options.path,
-            headers,
-            body,
-        };
-
-        let (status, response_headers, response_body) = if decode_body {
-            self.https.send_bytes_decoded(request).await?
+        let response = if decode_body {
+            self.inner.https.send(req).await?
         } else {
-            self.https.send(request).await?
+            self.inner.https.send_raw(req).await?
         };
 
-        if status == 401 {
+        if response.status() == StatusCode::UNAUTHORIZED {
             return Err(ClientError::Unauthorized);
         }
-        if !(200..300).contains(&status) {
-            return Err(ClientError::HttpError(reqkit::HttpError::Status(status)));
-        }
 
-        Ok((status, response_headers, response_body))
+        Ok(response.error_for_status()?)
     }
 
-    /// Parses a non-empty JSON response while preserving useful context on decode errors.
-    fn decode_json_response(
-        status: u16,
-        response_headers: &HeaderMap,
-        body: &[u8],
-    ) -> Result<Value, ClientError> {
-        if body.is_empty() {
-            return Err(ClientError::EmptyResponseBody);
-        }
-
-        let content_type = response_headers
-            .get(CONTENT_TYPE)
-            .and_then(|value| value.to_str().ok())
-            .unwrap_or("unknown");
-        let preview = String::from_utf8_lossy(body)
-            .trim()
-            .chars()
-            .take(200)
-            .collect::<String>();
-
-        from_slice(body).map_err(|error| {
-            reqkit::HttpError::Json(format!(
-                "non-JSON response: {error} (status={status}, content_type={content_type}, body={preview})"
-            ))
-            .into()
-        })
-    }
-
-    /// Populates a fresh `{"id": <verification_code>}` body when `verification` is `Some`.
-    async fn resolve_request_options<'a>(
-        &self,
+    /// Populates a fresh `{"id":<verification_code>}` JSON body directly from `snapshot`
+    /// without touching the session lock again.
+    fn apply_verification_body<'a>(
         options: &RequestOptions<'a>,
+        snapshot: &AuthSnapshot,
         verification: Option<PostVerificationMode>,
     ) -> Result<RequestOptions<'a>, ClientError> {
+        let Some(mode) = verification else {
+            return Ok(options.clone());
+        };
+
+        let verification_code = Self::verification_code_from_snapshot(snapshot, mode)?;
         let mut resolved = options.clone();
-        if let Some(mode) = verification {
-            let verification_code = self.post_verification_code(mode).await?;
-            resolved.body = Some(serde_json::json!({ "id": verification_code }).to_string());
-        }
+        resolved.body = Some(Bytes::from(format!(r#"{{"id":{verification_code}}}"#)));
         Ok(resolved)
     }
 
-    /// Sends an authenticated request and coordinates refresh when credentials are rejected.
+    /// Sends an authenticated request and coordinates single-flight `401` token recovery.
     async fn request_response(
         &self,
         options: RequestOptions<'_>,
         decode_body: bool,
         verification: Option<PostVerificationMode>,
-    ) -> Result<(u16, HeaderMap, reqkit::Bytes), ClientError> {
-        self.ensure_authenticated().await?;
-        let access_token = self.session.read().await.access_token.clone();
-        let attempt_options = self.resolve_request_options(&options, verification).await?;
+    ) -> Result<HttpResponse, ClientError> {
+        let snapshot = self.authenticated_snapshot().await?;
+        let attempt_options = Self::apply_verification_body(&options, &snapshot, verification)?;
 
         match self
-            .send_with_token(attempt_options, &access_token, decode_body)
+            .send_with_auth(attempt_options, snapshot.auth_header.clone(), decode_body)
             .await
         {
             Ok(response) => Ok(response),
             Err(ClientError::Unauthorized) => {
-                // Serialize only session recovery. Successful independent requests do not
-                // hold this lock and remain free to run at the same time.
-                let _auth_guard = self.authentication_lock.lock().await;
-                let current_token = self.session.read().await.access_token.clone();
+                // Serialize only session recovery. Concurrent healthy requests never contend
+                // on this mutex.
+                let _auth_guard = self.inner.authentication_lock.lock().await;
+                let current = self.read_session().snapshot();
 
-                // A request that started with an expired token may finish after another
-                // request has already refreshed it. Retry once with the newer token first.
-                if current_token != access_token {
+                // Another concurrent task may have refreshed the token while we waited for the
+                // mutex. Retry once with the newer token before starting another refresh.
+                if current.auth_header.is_some()
+                    && !AuthSnapshot::same_auth_header(&current.auth_header, &snapshot.auth_header)
+                {
                     let retry_options =
-                        self.resolve_request_options(&options, verification).await?;
+                        Self::apply_verification_body(&options, &current, verification)?;
                     match self
-                        .send_with_token(retry_options, &current_token, decode_body)
+                        .send_with_auth(retry_options, current.auth_header, decode_body)
                         .await
                     {
                         Ok(response) => return Ok(response),
@@ -226,33 +285,33 @@ impl crate::Client {
 
                 match self.refresh(options.referer).await {
                     Ok(()) => {
-                        let token = self.session.read().await.access_token.clone();
+                        let refreshed = self.read_session().snapshot();
                         let retry_options =
-                            self.resolve_request_options(&options, verification).await?;
+                            Self::apply_verification_body(&options, &refreshed, verification)?;
                         match self
-                            .send_with_token(retry_options, &token, decode_body)
+                            .send_with_auth(retry_options, refreshed.auth_header, decode_body)
                             .await
                         {
                             Ok(response) => Ok(response),
                             Err(ClientError::Unauthorized) => {
-                                self.clear_tokens().await;
+                                self.clear_tokens_in_memory();
                                 self.authenticate().await?;
-                                let token = self.session.read().await.access_token.clone();
+                                let fresh = self.read_session().snapshot();
                                 let retry_options =
-                                    self.resolve_request_options(&options, verification).await?;
-                                self.send_with_token(retry_options, &token, decode_body)
+                                    Self::apply_verification_body(&options, &fresh, verification)?;
+                                self.send_with_auth(retry_options, fresh.auth_header, decode_body)
                                     .await
                             }
                             Err(error) => Err(error),
                         }
                     }
                     Err(_) => {
-                        self.clear_tokens().await;
+                        self.clear_tokens_in_memory();
                         self.authenticate().await?;
-                        let token = self.session.read().await.access_token.clone();
+                        let fresh = self.read_session().snapshot();
                         let retry_options =
-                            self.resolve_request_options(&options, verification).await?;
-                        self.send_with_token(retry_options, &token, decode_body)
+                            Self::apply_verification_body(&options, &fresh, verification)?;
+                        self.send_with_auth(retry_options, fresh.auth_header, decode_body)
                             .await
                     }
                 }
@@ -261,91 +320,166 @@ impl crate::Client {
         }
     }
 
-    /// Sends a JSON request and returns the decoded value.
-    async fn request(
-        &self,
-        options: RequestOptions<'_>,
-        verification: Option<PostVerificationMode>,
-    ) -> Result<Value, ClientError> {
-        let (status, headers, body) = self.request_response(options, true, verification).await?;
-        Self::decode_json_response(status, &headers, &body)
-    }
-
-    /// Clears tokens after refresh failure so the next authentication flow starts fresh.
-    async fn clear_tokens(&self) {
-        let mut state = self.session.write().await;
-        state.access_token.clear();
-        state.refresh_token.clear();
-    }
-
-    /// Sends an authenticated GET request and deserializes its JSON response.
-    ///
-    /// `path` must be a service-relative path beginning with `/`. The response must be a
-    /// successful, non-empty JSON body; transport, authorization, empty-body, and JSON
-    /// decoding failures are returned as [`ClientError`].
-    ///
-    /// This method borrows the client immutably, so independent calls may be polled at the
-    /// same time. Authentication recovery is coordinated internally.
+    /// Sends an authenticated GET request and deserializes its JSON response directly into `T`.
     pub(crate) async fn get<T: DeserializeOwned>(
         &self,
         path: &str,
         referer: Option<&str>,
     ) -> Result<T, ClientError> {
-        let v = self
-            .request(
-                RequestOptions {
-                    method: Method::GET,
-                    path,
-                    body: None,
-                    referer,
-                },
-                None,
-            )
-            .await?;
-        Ok(serde_json::from_value(v)?)
-    }
-
-    /// Sends a JSON POST request carrying a fresh verification `{"id": ...}` body and deserializes the response.
-    ///
-    /// Callers should restrict paths to known read-only data endpoints.
-    pub(crate) async fn post_verified<T: DeserializeOwned>(
-        &self,
-        path: &str,
-        referer: Option<&str>,
-        mode: PostVerificationMode,
-    ) -> Result<T, ClientError> {
-        let value = self
-            .request(
-                RequestOptions {
-                    method: Method::POST,
-                    path,
-                    body: None,
-                    referer,
-                },
-                Some(mode),
-            )
-            .await?;
-        Ok(serde_json::from_value(value)?)
-    }
-
-    /// Downloads the response body as bytes without JSON parsing or content decoding.
-    pub(crate) async fn bytes(
-        &self,
-        path: &str,
-        referer: Option<&str>,
-    ) -> Result<Vec<u8>, ClientError> {
-        let (_, _, body) = self
+        let response = self
             .request_response(
                 RequestOptions {
                     method: Method::GET,
                     path,
                     body: None,
                     referer,
+                    timeout: None,
+                },
+                true,
+                None,
+            )
+            .await?;
+        decode_json_response(&response)
+    }
+
+    /// Sends an authenticated GET request with an optional timeout, mapping empty JSON arrays
+    /// `[]` to `T::default()` without intermediate `serde_json::Value` allocation.
+    pub(crate) async fn get_or_empty_array<T: DeserializeOwned + Default>(
+        &self,
+        path: &str,
+        referer: Option<&str>,
+        timeout: Option<Duration>,
+    ) -> Result<T, ClientError> {
+        let response = self
+            .request_response(
+                RequestOptions {
+                    method: Method::GET,
+                    path,
+                    body: None,
+                    referer,
+                    timeout,
+                },
+                true,
+                None,
+            )
+            .await?;
+        decode_json_or_empty_array(&response)
+    }
+
+    /// Sends a JSON POST request carrying a fresh verification `{"id":...}` body and deserializes
+    /// the response directly into `T`.
+    pub(crate) async fn post_verified<T: DeserializeOwned>(
+        &self,
+        path: &str,
+        referer: Option<&str>,
+        mode: PostVerificationMode,
+    ) -> Result<T, ClientError> {
+        self.post_verified_with_timeout(path, referer, mode, None)
+            .await
+    }
+
+    /// Sends a verified POST request with an optional per-request timeout override.
+    pub(crate) async fn post_verified_with_timeout<T: DeserializeOwned>(
+        &self,
+        path: &str,
+        referer: Option<&str>,
+        mode: PostVerificationMode,
+        timeout: Option<Duration>,
+    ) -> Result<T, ClientError> {
+        let response = self
+            .request_response(
+                RequestOptions {
+                    method: Method::POST,
+                    path,
+                    body: None,
+                    referer,
+                    timeout,
+                },
+                true,
+                Some(mode),
+            )
+            .await?;
+        decode_json_response(&response)
+    }
+
+    /// Sends a verified POST request, mapping empty JSON arrays `[]` to `T::default()` without
+    /// intermediate `serde_json::Value` allocation.
+    pub(crate) async fn post_verified_or_empty_array<T: DeserializeOwned + Default>(
+        &self,
+        path: &str,
+        referer: Option<&str>,
+        mode: PostVerificationMode,
+        timeout: Option<Duration>,
+    ) -> Result<T, ClientError> {
+        let response = self
+            .request_response(
+                RequestOptions {
+                    method: Method::POST,
+                    path,
+                    body: None,
+                    referer,
+                    timeout,
+                },
+                true,
+                Some(mode),
+            )
+            .await?;
+        decode_json_or_empty_array(&response)
+    }
+
+    /// Downloads the raw undecoded response body as bytes.
+    pub(crate) async fn bytes(
+        &self,
+        path: &str,
+        referer: Option<&str>,
+    ) -> Result<Vec<u8>, ClientError> {
+        let response = self
+            .request_response(
+                RequestOptions {
+                    method: Method::GET,
+                    path,
+                    body: None,
+                    referer,
+                    timeout: None,
                 },
                 false,
                 None,
             )
             .await?;
-        Ok(body.to_vec())
+        Ok(response.into_bytes().to_vec())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn empty_json_array_detection_handles_whitespace_and_non_empty() {
+        assert!(is_empty_json_array(b"[]"));
+        assert!(is_empty_json_array(b"  [ \n\t ] "));
+        assert!(!is_empty_json_array(b"[1]"));
+        assert!(!is_empty_json_array(b"{}"));
+        assert!(!is_empty_json_array(b""));
+    }
+
+    #[test]
+    fn referer_override_uses_static_values_for_known_paths() {
+        assert!(referer_override(None).is_none());
+        assert!(referer_override(Some("/")).is_none());
+        assert_eq!(
+            referer_override(Some("/floor-sheet"))
+                .unwrap()
+                .to_str()
+                .unwrap(),
+            "https://nepalstock.com/floor-sheet"
+        );
+        assert_eq!(
+            referer_override(Some("/marketdepth/131"))
+                .unwrap()
+                .to_str()
+                .unwrap(),
+            "https://nepalstock.com/marketdepth/131"
+        );
     }
 }

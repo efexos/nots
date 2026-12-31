@@ -1,22 +1,16 @@
 //! Infallible browser User-Agent resolution, validation, and matching header emulation.
 
-use reqkit::{HeaderMap, HeaderName, HeaderValue};
+use reqkit::{
+    HeaderMap, HeaderName, HeaderValue,
+    header::{ACCEPT, ACCEPT_LANGUAGE, REFERER},
+};
 use ua::{
-    Arch, ClientHints, DeviceClass, Engine, FetchMode, GeneratedUa, OsFamily, PlatformInfo,
-    Preset, UaFormat, UaStrictness, parse_user_agent,
+    Arch, ClientHints, DeviceClass, Engine, FetchMode, GeneratedUa, OsFamily, ParsedUserAgent,
+    PlatformInfo, Preset, UaFormat, UaStrictness, parse_user_agent,
 };
 
-/// Returns `true` only if `agent` is a genuine, modern, HTTP-valid browser `User-Agent`.
-///
-/// Rejects empty strings, invalid HTTP header values, bots/crawlers/CLI clients, unknown
-/// browsers/OSes/devices, and legacy `ua` 1.x or unreduced desktop Chromium strings so that
-/// persisted state upgrades automatically.
-pub(crate) fn is_valid_browser_user_agent(agent: &str) -> bool {
-    if agent.is_empty() || HeaderValue::from_str(agent).is_err() {
-        return false;
-    }
-
-    let parsed = parse_user_agent(agent);
+/// Validates a pre-parsed `User-Agent` to avoid parsing the same string twice.
+fn validate_parsed_user_agent(agent: &str, parsed: &ParsedUserAgent) -> bool {
     if parsed.is_bot
         || parsed.browser.engine() == Engine::Unknown
         || parsed.version.is_none()
@@ -50,6 +44,19 @@ pub(crate) fn is_valid_browser_user_agent(agent: &str) -> bool {
     true
 }
 
+/// Returns `true` only if `agent` is a genuine, modern, HTTP-valid browser `User-Agent`.
+///
+/// Rejects empty strings, invalid HTTP header values, bots/crawlers/CLI clients, unknown
+/// browsers/OSes/devices, and legacy `ua` 1.x or unreduced desktop Chromium strings so that
+/// persisted state upgrades automatically.
+pub(crate) fn is_valid_browser_user_agent(agent: &str) -> bool {
+    if agent.is_empty() || HeaderValue::from_str(agent).is_err() {
+        return false;
+    }
+    let parsed = parse_user_agent(agent);
+    validate_parsed_user_agent(agent, &parsed)
+}
+
 /// Returns an OS-appropriate fallback browser [`Preset`].
 fn fallback_browser_preset() -> Preset {
     Preset::for_os(ua::platform::current_os())
@@ -59,6 +66,9 @@ fn fallback_browser_preset() -> Preset {
 }
 
 /// Infallibly generates a realistic modern reduced browser [`GeneratedUa`].
+///
+/// Uses `ua` 2.0 process-wide detection caching (`cached(true)`) so subsequent client
+/// initializations avoid redundant OS browser scans.
 pub(crate) fn generate_browser_ua() -> GeneratedUa {
     let generated = ua::builder()
         .strictness(UaStrictness::BestEffort)
@@ -100,24 +110,37 @@ impl BrowserProfile {
         }
     }
 
-    /// Builds a [`BrowserProfile`] from a freshly generated [`GeneratedUa`].
-    fn from_generated(generated: GeneratedUa) -> Self {
+    /// Builds a [`BrowserProfile`] from a [`GeneratedUa`].
+    pub(crate) fn from_generated(generated: GeneratedUa) -> Self {
         let user_agent = generated.as_str().to_owned();
         let raw_headers = generated.headers_with_fetch(FetchMode::SameOrigin);
         Self::from_raw(user_agent, raw_headers)
     }
 
+    /// Builds a [`BrowserProfile`] from a curated [`Preset`].
+    pub(crate) fn from_preset(preset: Preset) -> Self {
+        Self::from_generated(preset.build())
+    }
+
     /// Reconstructs a [`BrowserProfile`] from a persisted `User-Agent` if valid.
     fn from_persisted(agent: &str) -> Option<Self> {
-        if !is_valid_browser_user_agent(agent) {
+        if agent.is_empty() || HeaderValue::from_str(agent).is_err() {
             return None;
         }
 
         let parsed = parse_user_agent(agent);
-        let version = parsed.version?;
-        let platform = PlatformInfo::new(parsed.os, parsed.arch.unwrap_or(Arch::X86_64));
+        if !validate_parsed_user_agent(agent, &parsed) {
+            return None;
+        }
 
-        let mut raw_headers = vec![("User-Agent", agent.to_owned())];
+        let version = parsed.version?;
+        let mut platform = PlatformInfo::new(parsed.os, parsed.arch.unwrap_or(Arch::X86_64));
+        if let Some(os_ver) = parsed.os_version {
+            platform = platform.with_os_version(os_ver);
+        }
+
+        let mut raw_headers = Vec::with_capacity(8);
+        raw_headers.push(("User-Agent", agent.to_owned()));
         if let Some(hints) = ClientHints::from_browser(&platform, parsed.browser, version) {
             raw_headers.extend(hints.low_entropy_headers());
         }
@@ -144,6 +167,25 @@ impl BrowserProfile {
     /// Returns the emulated browser `User-Agent` string.
     pub(crate) fn user_agent(&self) -> &str {
         &self.user_agent
+    }
+
+    /// Builds the client-wide default [`HeaderMap`] passed once to [`reqkit::HttpClientBuilder`].
+    ///
+    /// Precomputing all static headers once avoids allocating and populating a fresh header map
+    /// on every request.
+    pub(crate) fn to_default_headers(&self) -> HeaderMap {
+        let mut headers = HeaderMap::with_capacity(self.headers.len() + 4);
+        headers.insert(
+            ACCEPT,
+            HeaderValue::from_static("application/json, text/plain, */*"),
+        );
+        headers.insert(
+            ACCEPT_LANGUAGE,
+            HeaderValue::from_static("en-GB,en-US;q=0.9,en;q=0.8"),
+        );
+        headers.insert(REFERER, HeaderValue::from_static("https://nepalstock.com/"));
+        self.apply_headers(&mut headers);
+        headers
     }
 
     /// Inserts `User-Agent`, matching `Sec-CH-UA*`, and `Sec-Fetch-*` headers into `headers`.
@@ -190,7 +232,7 @@ mod tests {
         let invalid_cases = [
             "",
             "Mozilla/5.0",
-            "nots/0.6.3",
+            "nots/0.7.0",
             "curl/8.7.1",
             "reqwest/0.12.0",
             "Mozilla/5.0 (compatible; Googlebot/2.1; +http://www.google.com/bot.html)",
@@ -221,8 +263,7 @@ mod tests {
             let (profile, regenerated) = BrowserProfile::resolve(&ua_str);
             assert!(!regenerated);
 
-            let mut headers = HeaderMap::new();
-            profile.apply_headers(&mut headers);
+            let headers = profile.to_default_headers();
 
             assert_eq!(
                 headers.get(USER_AGENT).and_then(|v| v.to_str().ok()),
@@ -243,6 +284,10 @@ mod tests {
                 headers.get("sec-fetch-site").and_then(|v| v.to_str().ok()),
                 Some("same-origin")
             );
+            assert_eq!(
+                headers.get(REFERER).and_then(|v| v.to_str().ok()),
+                Some("https://nepalstock.com/")
+            );
         }
     }
 
@@ -253,8 +298,7 @@ mod tests {
             let (profile, regenerated) = BrowserProfile::resolve(&ua_str);
             assert!(!regenerated);
 
-            let mut headers = HeaderMap::new();
-            profile.apply_headers(&mut headers);
+            let headers = profile.to_default_headers();
 
             assert_eq!(
                 headers.get(USER_AGENT).and_then(|v| v.to_str().ok()),
@@ -280,7 +324,7 @@ mod tests {
 
     #[test]
     fn apply_headers_overrides_non_browser_user_agent() {
-        let (profile, _) = BrowserProfile::resolve(&Preset::ChromeLinux.user_agent());
+        let profile = BrowserProfile::from_preset(Preset::ChromeLinux);
         let mut headers = HeaderMap::new();
         headers.insert(USER_AGENT, HeaderValue::from_static("curl/8.0"));
 

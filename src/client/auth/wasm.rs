@@ -1,7 +1,15 @@
-//! WebAssembly module download and Wasmi runtime wrapper for token reconstruction.
+//! WebAssembly module download, one-time compilation, and Wasmi runtime wrapper.
 
 use std::error::Error;
 use std::fmt;
+use std::time::Duration;
+
+use reqkit::{HeaderValue, StatusCode, header::ACCEPT};
+
+/// Maximum retry attempts when downloading `/assets/prod/css.wasm`.
+const WASM_DOWNLOAD_ATTEMPTS: u8 = 3;
+/// Base retry delay between failed Wasm download attempts.
+const WASM_DOWNLOAD_RETRY_DELAY: Duration = Duration::from_millis(300);
 
 /// Errors produced when loading, compiling, instantiating, or invoking the auth Wasm module.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -33,58 +41,55 @@ impl fmt::Display for WasmError {
 
 impl Error for WasmError {}
 
-/// Thread-affine Wasmi store and instantiated module used inside blocking auth tasks.
-pub(crate) struct Wasm {
+/// Precompiled, thread-safe Wasmi [`wasmi::Engine`] and [`wasmi::Module`] cached once per client.
+///
+/// Cloning is cheap (`Arc`-backed inside `wasmi`), avoiding repeated module validation and
+/// bytecode compilation across token refreshes and re-authentication flows.
+#[derive(Clone)]
+pub(crate) struct CompiledWasm {
     engine: wasmi::Engine,
-    store: Option<wasmi::Store<()>>,
-    instance: Option<wasmi::Instance>,
+    module: wasmi::Module,
 }
 
-impl Wasm {
-    /// Creates an uninitialized Wasmi engine.
-    pub(crate) fn new() -> Self {
-        Self {
-            engine: wasmi::Engine::default(),
-            store: None,
-            instance: None,
-        }
+impl CompiledWasm {
+    /// Validates and compiles raw WebAssembly module bytes once.
+    pub(crate) fn compile(bytes: &[u8]) -> Result<Self, WasmError> {
+        let engine = wasmi::Engine::default();
+        let module = wasmi::Module::new(&engine, bytes)
+            .map_err(|e| WasmError::Compilation(e.to_string()))?;
+        Ok(Self { engine, module })
     }
 
-    /// Compiles and instantiates the supplied WebAssembly module bytes.
-    pub(crate) fn init(&mut self, bytes: &[u8]) -> Result<(), WasmError> {
-        let module = wasmi::Module::new(&self.engine, bytes)
-            .map_err(|e| WasmError::Compilation(e.to_string()))?;
+    /// Instantiates the precompiled module into a lightweight per-invocation [`WasmInstance`].
+    pub(crate) fn instantiate(&self) -> Result<WasmInstance, WasmError> {
         let mut store = wasmi::Store::new(&self.engine, ());
         let linker = wasmi::Linker::<()>::new(&self.engine);
         let instance = linker
-            .instantiate_and_start(&mut store, &module)
+            .instantiate_and_start(&mut store, &self.module)
             .map_err(|e| WasmError::Instantiation(e.to_string()))?;
 
-        self.store = Some(store);
-        self.instance = Some(instance);
-        Ok(())
+        Ok(WasmInstance { store, instance })
     }
+}
 
+/// Short-lived instantiated Wasmi execution context used inside blocking auth tasks.
+pub(crate) struct WasmInstance {
+    store: wasmi::Store<()>,
+    instance: wasmi::Instance,
+}
+
+impl WasmInstance {
     /// Invokes a 5-argument exported function and returns its `i32` result.
     pub(crate) fn call(&mut self, name: &str, args: [i32; 5]) -> Result<i32, WasmError> {
-        let (store, instance) = match (self.store.as_mut(), self.instance.as_ref()) {
-            (Some(s), Some(i)) => (s, i),
-            _ => {
-                return Err(WasmError::Function {
-                    function: "wasm".to_owned(),
-                    message: "module is not initialized".to_owned(),
-                });
-            }
-        };
-
-        let func = instance
-            .get_typed_func::<(i32, i32, i32, i32, i32), i32>(&*store, name)
+        let func = self
+            .instance
+            .get_typed_func::<(i32, i32, i32, i32, i32), i32>(&self.store, name)
             .map_err(|e| WasmError::Function {
                 function: name.to_owned(),
                 message: format!("export not found or signature mismatch: {e}"),
             })?;
 
-        func.call(store, (args[0], args[1], args[2], args[3], args[4]))
+        func.call(&mut self.store, (args[0], args[1], args[2], args[3], args[4]))
             .map_err(|e| WasmError::Function {
                 function: name.to_owned(),
                 message: format!("call failed: {e}"),
@@ -93,55 +98,70 @@ impl Wasm {
 }
 
 impl crate::Client {
-    /// Returns the cached `css.wasm` module bytes, downloading them once on first use.
-    pub(crate) async fn wasm_bytes(&self) -> Result<Vec<u8>, crate::ClientError> {
-        let bytes = self
-            .wasm_bytes
-            .get_or_try_init(|| async { self.download_wasm_bytes().await })
+    /// Returns the cached precompiled `css.wasm` module, downloading and compiling it once.
+    pub(crate) async fn compiled_wasm(&self) -> Result<CompiledWasm, crate::ClientError> {
+        let compiled = self
+            .inner
+            .wasm
+            .get_or_try_init(|| async {
+                let bytes = self.download_wasm_bytes().await?;
+                let compiled = tokio::task::spawn_blocking(move || CompiledWasm::compile(&bytes))
+                    .await
+                    .map_err(|error| {
+                        crate::ClientError::Wasm(WasmError::Compilation(error.to_string()))
+                    })??;
+                Ok::<CompiledWasm, crate::ClientError>(compiled)
+            })
             .await?;
-        Ok(bytes.clone())
+        Ok(compiled.clone())
     }
 
     /// Downloads `/assets/prod/css.wasm` with up to three attempts on transient failures.
-    async fn download_wasm_bytes(&self) -> Result<Vec<u8>, crate::ClientError> {
+    async fn download_wasm_bytes(&self) -> Result<reqkit::Bytes, crate::ClientError> {
         let mut last_error = None;
 
-        let headers = self.build_headers(crate::client::transport::HeaderOptions {
-            accept: "*/*",
-            referer: None,
-            extra_headers: &[],
-        });
-
-        for attempt in 1..=3 {
-            let req = reqkit::HttpRequest {
-                method: reqkit::Method::GET,
-                path: "/assets/prod/css.wasm",
-                headers: headers.clone(),
-                body: reqkit::Bytes::new(),
-            };
-
-            match self.https.send(req).await {
-                Ok((status, _, body)) => {
-                    if status == 401 {
+        for attempt in 1..=WASM_DOWNLOAD_ATTEMPTS {
+            match self
+                .inner
+                .https
+                .get("/assets/prod/css.wasm")
+                .header_typed(ACCEPT, HeaderValue::from_static("*/*"))
+                .send_raw()
+                .await
+            {
+                Ok(response) => {
+                    if response.status() == StatusCode::UNAUTHORIZED {
                         return Err(crate::ClientError::Unauthorized);
                     }
-                    if (200..300).contains(&status) {
-                        return Ok(body.to_vec());
+                    if response.is_success() {
+                        return Ok(response.into_bytes());
                     }
-
-                    last_error = Some(crate::ClientError::HttpError(reqkit::HttpError::Status(
-                        status,
-                    )));
+                    let retry_after = response.retry_after();
+                    let err = response
+                        .error_for_status()
+                        .expect_err("non-2xx status must error");
+                    last_error = Some(crate::ClientError::HttpError(err));
+                    if attempt < WASM_DOWNLOAD_ATTEMPTS {
+                        let delay = retry_after
+                            .unwrap_or(WASM_DOWNLOAD_RETRY_DELAY)
+                            .min(Duration::from_secs(5));
+                        tokio::time::sleep(delay).await;
+                    }
                 }
-                Err(e) => {
-                    last_error = Some(crate::ClientError::HttpError(e));
+                Err(err) => {
+                    let delay = err
+                        .retry_after()
+                        .unwrap_or(WASM_DOWNLOAD_RETRY_DELAY)
+                        .min(Duration::from_secs(5));
+                    last_error = Some(crate::ClientError::HttpError(err));
+                    if attempt < WASM_DOWNLOAD_ATTEMPTS {
+                        tokio::time::sleep(delay).await;
+                    }
                 }
-            }
-            if attempt < 3 {
-                tokio::time::sleep(std::time::Duration::from_millis(300)).await;
             }
         }
-        Err(last_error.expect("At least one attempt was made"))
+
+        Err(last_error.expect("at least one attempt was made"))
     }
 }
 
@@ -150,7 +170,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn wasmi_compiles_and_calls_five_arg_export() {
+    fn wasmi_compiles_once_and_instantiates_reusably() {
         // Minimal Wasm module exporting `sum5(i32, i32, i32, i32, i32) -> i32`.
         const WASM_SUM5: &[u8] = &[
             0x00, 0x61, 0x73, 0x6d, // magic
@@ -166,10 +186,14 @@ mod tests {
             0x0b, // end
         ];
 
-        let mut wasm = Wasm::new();
-        wasm.init(WASM_SUM5).unwrap();
-        let res = wasm.call("sum5", [1, 2, 3, 4, 5]).unwrap();
-        assert_eq!(res, 15);
-        assert!(wasm.call("missing", [0; 5]).is_err());
+        let compiled = CompiledWasm::compile(WASM_SUM5).unwrap();
+        let cloned = compiled.clone();
+
+        let mut inst1 = compiled.instantiate().unwrap();
+        assert_eq!(inst1.call("sum5", [1, 2, 3, 4, 5]).unwrap(), 15);
+        assert!(inst1.call("missing", [0; 5]).is_err());
+
+        let mut inst2 = cloned.instantiate().unwrap();
+        assert_eq!(inst2.call("sum5", [10, 20, 30, 40, 50]).unwrap(), 150);
     }
 }

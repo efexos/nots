@@ -15,14 +15,21 @@ An unofficial asynchronous Rust client for querying Nepal Stock Exchange (NEPSE)
 ## Features
 
 - **Typed asynchronous API** across market status, indices, index graphs, rankings, market/sector summaries, margin trading reports, securities, order-book depth, notices, disclosures, press releases, daily prices, and floorsheets.
-- **Shared session state across `Client` clones** (`Arc`-backed `RwLock` session state, `Mutex` single-flight authentication gate, `OnceCell`-cached WebAssembly module, and pooled HTTPS transport via `reqkit`).
-- **Persistent session & browser emulation** stored locally via `persistx` (`<config_dir>/nots/client_state.bin`), always emulating a real browser `User-Agent` (with matching `Sec-CH-UA*` / `Sec-Fetch-*` headers and automatic browser preset fallback in headless environments), plus automatic `401` token refresh and fallback re-authentication.
-- **Bounded concurrent pagination** for daily-price, floorsheet, margin-trade, and index-history downloads (up to 3 concurrent in-flight page requests, 100 ms start pacing, and up to 6 attempts with exponential backoff on transient transport failures).
-- **Cross-platform WebAssembly token reconstruction** via `wasmi`.
+- **High-throughput, low-allocation runtime**:
+  - Single-`Arc` `Client` clones (`Arc::clone` with zero heap allocations) sharing one session cache, authentication gate, precompiled WebAssembly module, and pooled HTTP/2 HTTPS transport (`reqkit` 0.3).
+  - Direct single-pass streaming JSON deserialization from wire bytes (no intermediate `serde_json::Value` or `#[serde(untagged)]`/`#[serde(flatten)]` AST buffering).
+  - Precomputed client-wide default browser headers, static `Referer`/`Origin` headers, and a sensitive-marked cached `Authorization` header (`Bytes` refcount clone per request).
+  - Concurrent cold-start authentication (`css.wasm` download/compile overlapped with `/api/authenticate/prove`) and one-time `wasmi` `Engine`/`Module` compilation.
+- **Encrypted, crash-safe session persistence (`keycrypt` 0.4 + `persistx` 2.0)**:
+  - Credentials (`access_token` and `refresh_token`) are kept in zeroized, redacted `keycrypt::SecretString` containers.
+  - Persisted state (`<config_dir>/nots/client_state.bin`) is encrypted with AES-256-GCM (`v2` key-ID envelopes with domain-separated AAD) via `keycrypt::Vault` backed by the OS keychain (`keychain` feature, enabled by default), wrapped in `persistx` 2.0 `PXF2` CRC-32 integrity framing with cross-process advisory locking, rotating backups (`.bak.1`..`.bak.2`), automatic corruption recovery, and seamless migration from legacy `0.6.x` plaintext state files.
+  - Headless/container environments automatically fall back to ephemeral in-memory sessions when no OS keychain is available, or accept an explicit 32-byte `keycrypt::Key` via `ClientBuilder::encryption_key`.
+- **Browser identity emulation (`ua` 2.0)**: Always emulates a genuine modern reduced browser `User-Agent` with matching `Sec-CH-UA*` Client Hints and `Sec-Fetch-*` headers (with cached OS browser detection and curated preset fallback/overrides).
+- **Pipelined concurrent pagination & atomic downloads**: Bounded concurrent page fetching with configurable concurrency, start pacing, jittered exponential backoff honoring `Retry-After`, and crash-safe atomic JSON exports via `persistx::PersistDir` on Tokio's blocking pool.
 
 ## TLS Certificates (`certs/`)
 
-The upstream host (`nepalstock.com`) presents only its **leaf TLS certificate** during the TLS handshake without sending the intermediate CA certificate (**GeoTrust TLS RSA CA G1**). Because `nots` uses strict OS-verified TLS (`reqkit` / `rustls-platform-verifier`), environments that do not automatically fetch missing intermediates via AIA (or containers/minimal OS installs) may fail TLS verification until the intermediate CA certificate is installed in the system or user certificate store.
+The upstream host (`nepalstock.com`) presents only its **leaf TLS certificate** during the TLS handshake without sending the intermediate CA certificate (**GeoTrust TLS RSA CA G1**). Because `nots` uses strict OS-verified TLS (`reqkit` / `rustls-platform-verifier`), environments that do not automatically fetch missing intermediates via AIA (or containers/minimal OS installs) may fail TLS verification until the intermediate CA certificate is installed in the system or user certificate store (or a custom `TlsConfig` is supplied via `ClientBuilder::tls_config`).
 
 This repository and crate bundle the intermediate CA certificate in both formats:
 
@@ -104,17 +111,25 @@ Add `nots` and `tokio` to your `Cargo.toml`:
 
 ```toml
 [dependencies]
-nots = "0.6.2"
+nots = "0.7.0"
 tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
 ```
 
-Or run:
+For headless servers/containers without OS keychain dependencies:
 
-```sh
-cargo add nots tokio --features tokio/macros,tokio/rt-multi-thread
+```toml
+[dependencies]
+nots = { version = "0.7.0", default-features = false }
 ```
 
-> **Note:** `nots` uses Rust edition `2024` and requires Rust `1.85` or newer.
+### Feature Flags
+
+| Feature | Default | Description |
+| :--- | :--- | :--- |
+| `keychain` | Yes | Enables OS keychain-backed encryption (`keycrypt/keychain`) for persisted session files |
+| `brotli` | No | Enables Brotli (`br`) response decoding via `reqkit/brotli` |
+
+> **Note:** `nots` uses Rust edition `2024` and requires Rust `1.89` or newer.
 
 ## Quick Start
 
@@ -141,11 +156,35 @@ async fn main() -> Result<(), ClientError> {
 }
 ```
 
-`Client::clone()` shares the same session lock, authentication gate, cached Wasm module, and HTTPS connection pool, so clones can be passed freely across spawned tasks.
+### Customized Client (`ClientBuilder`)
+
+```rust,no_run
+use nots::{Client, ClientError, Key, Preset};
+use std::time::Duration;
+
+#[tokio::main]
+async fn main() -> Result<(), ClientError> {
+    // Headless encrypted persistence with a KMS/env-provided key, or `.ephemeral()` for in-memory only.
+    let key = Key::generate()?;
+    let client = Client::builder()
+        .encryption_key(key)
+        .session_path("/var/lib/my-app/nepse_session.bin")
+        .user_agent_preset(Preset::ChromeLinux)
+        .timeout(Duration::from_secs(20))
+        .max_concurrent_pages(4)
+        .build()
+        .await?;
+
+    println!("Using UA: {}", client.user_agent());
+    Ok(())
+}
+```
+
+`Client::clone()` is a single `Arc` refcount bump sharing the session cache, authentication gate, precompiled Wasm module, encrypted store, and HTTPS connection pool, so clones can be passed freely across spawned tasks.
 
 ## Downloading Data
 
-The download helpers create the destination directory when needed and write pretty-printed JSON files named `<business_date>.json`:
+The download helpers write pretty-printed JSON files atomically via `persistx::PersistDir` on Tokio's blocking pool as `<business_date>.json`:
 
 ```rust,no_run
 use nots::{Client, ClientError};
@@ -171,11 +210,21 @@ async fn main() -> Result<(), ClientError> {
 ```
 
 - **Prices (`download_today_prices`, `download_today_prices_date`):** Uses the `business_date` from the first returned record, or falls back to the current local date (`download_today_prices`) or requested `date` (`download_today_prices_date`) when the response is empty.
-- **Floorsheet (`download_today_floorsheet`):** Sorts all fetched trades by `trade_time` and saves under the `business_date` from the first trade. If the response is empty, no file is written because no business date is available.
+- **Floorsheet (`download_today_floorsheet`):** Sorts all fetched trades in place by `(trade_time, contract_id)`, deduplicates by `contract_id`, and saves under the `business_date` from the first trade. If the response is empty, no file is written because no business date is available.
 - **Margin Trades (`download_today_margin_trades`, `download_margin_trades_date`, `download_margin_trades_history`):** Fetches all pages for each date and saves `<business_date>.json` (falling back to the current local date or requested `date` when empty).
-- **Index History (`download_today_index_history`, `download_index_history`):** Discovers all main and sector indices via `nepse_index()` and `sector_index()`, fetches their latest or full paginated history, groups records by `business_date`, and saves `<business_date>.json` sorted by `exchange_index_id`.
+- **Index History (`download_today_index_history`, `download_index_history`):** Discovers all main and sector indices concurrently via `nepse_index()` and `sector_index()`, pipelines all page fetches through a bounded worker pool, groups records by `business_date`, and writes `<business_date>.json` sorted by `exchange_index_id`.
 
 ## API Overview
+
+### Client Lifecycle & Configuration
+
+| Method | Return Type | Description |
+| :--- | :--- | :--- |
+| `Client::new()` | `Result<Client, ClientError>` | Creates a client with production defaults |
+| `Client::builder()` | `ClientBuilder` | Configures timeouts, TLS, hooks, browser preset, session storage, and pagination |
+| `user_agent()` | `&str` | Active emulated browser `User-Agent` string |
+| `is_authenticated()` | `bool` | Whether a non-empty access token is currently cached |
+| `clear_session()` | `Result<(), ClientError>` | Wipes cached tokens from memory and persists the cleared state |
 
 ### Market & Indices
 
@@ -242,22 +291,25 @@ async fn main() -> Result<(), ClientError> {
 
 ## Error Handling
 
-All public fallible operations return `Result<_, ClientError>`:
+All public fallible operations return `Result<_, ClientError>` (marked `#[non_exhaustive]`):
 
 | Variant | Meaning |
 | :--- | :--- |
-| `HttpError(reqkit::HttpError)` | HTTPS transport, TLS, timeout, status, or response decoding error |
+| `HttpError(reqkit::HttpError)` | HTTPS transport, TLS, timeout, status (`StatusError`), or response decoding error |
 | `UserAgentError(ua::AgentError)` | Cross-platform User-Agent generation error |
-| `PersistError(persistx::PersistError)` | Session state load/save error |
+| `PersistError(persistx::PersistError)` | Session state or atomic export load/save error |
+| `Crypto(keycrypt::CryptoError)` | Session encryption, decryption, or key-store error |
 | `Unauthorized` | Authentication or refresh rejected by the server (`401`) |
 | `Wasm(WasmError)` | WebAssembly download, compilation, instantiation, or export invocation error |
 | `EmptyResponseBody` | Server returned HTTP `2xx` with an empty body when JSON was expected |
 | `MissingRefreshToken` | Session refresh attempted without a stored refresh token |
 | `Json(serde_json::Error)` | JSON deserialization or pretty-serialization failure |
-| `Io(std::io::Error)` | Local directory creation or file write error |
+| `Io(std::io::Error)` | Local file-system error |
 | `Date(DateError)` | Business-date parsing or calendar arithmetic error |
-| `TaskJoin(tokio::task::JoinError)` | Spawned concurrent page-fetch task failed to join |
+| `TaskJoin(tokio::task::JoinError)` | Spawned concurrent task or blocking worker failed to join |
 | `InvalidVerificationSeed(i64)` | Server's market status ID was outside the supported verification seed table |
+
+Helper methods on `ClientError`: `is_unauthorized()`, `is_timeout()`, `status()`, `retry_after()`, and `is_retryable()`.
 
 ## Tests
 

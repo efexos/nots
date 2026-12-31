@@ -8,19 +8,16 @@ use crate::{
     },
 };
 
-/// Builds the security-listing query path with delisted and optional promoter filters.
-fn securities_path(non_delisted: bool, non_promoter: Option<bool>) -> String {
-    let mut path = format!(
-        "/api/nots/security?nonDelisted={}",
-        if non_delisted { "true" } else { "false" }
-    );
-
-    if let Some(non_promoter) = non_promoter {
-        path.push_str("&nonPromoter=");
-        path.push_str(if non_promoter { "true" } else { "false" });
+/// Returns the static security-listing query path with zero allocations.
+const fn securities_path(non_delisted: bool, non_promoter: Option<bool>) -> &'static str {
+    match (non_delisted, non_promoter) {
+        (true, None) => "/api/nots/security?nonDelisted=true",
+        (false, None) => "/api/nots/security?nonDelisted=false",
+        (true, Some(true)) => "/api/nots/security?nonDelisted=true&nonPromoter=true",
+        (true, Some(false)) => "/api/nots/security?nonDelisted=true&nonPromoter=false",
+        (false, Some(true)) => "/api/nots/security?nonDelisted=false&nonPromoter=true",
+        (false, Some(false)) => "/api/nots/security?nonDelisted=false&nonPromoter=false",
     }
-
-    path
 }
 
 /// Builds the security-detail endpoint path for `security_id`.
@@ -43,7 +40,7 @@ impl Client {
         non_delisted: bool,
         non_promoter: Option<bool>,
     ) -> Result<SecurityListResponse, ClientError> {
-        self.get(&securities_path(non_delisted, non_promoter), Some("/"))
+        self.get(securities_path(non_delisted, non_promoter), Some("/"))
             .await
     }
 

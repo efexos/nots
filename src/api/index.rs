@@ -1,30 +1,31 @@
-//! Index history queries and local downloads.
+//! Index history queries and local atomic JSON downloads.
+
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::path::Path;
+use std::time::Duration;
+
+use tokio::task::JoinSet;
 
 use crate::{
     Client, ClientError,
     api::{
-        build_query,
-        download::{MAX_CONCURRENT_PAGE_REQUESTS, PageRequestPacer, retry_page_request},
+        PathQueryBuilder,
+        download::{PageRequestPacer, retry_page_request, write_json_entries, write_json_entry},
     },
+    client::date::CivilDate,
     models::index::{IndexHistory, IndexHistoryResponse},
 };
-use std::{
-    collections::{BTreeMap, BTreeSet},
-    path::Path,
-};
-use tokio::task::JoinSet;
+
+/// Estimated pretty-printed JSON size per index history record (bytes).
+const ESTIMATED_BYTES_PER_INDEX_RECORD: usize = 360;
 
 /// Builds the index history query path for `index_id` with optional pagination parameters.
 fn index_history_path(index_id: u64, page: Option<u32>, size: Option<u32>) -> String {
-    let page = page.map(|page| page.to_string());
-    let size = size.map(|size| size.to_string());
-    let query = build_query(&[("page", page.as_deref()), ("size", size.as_deref())]);
-
-    if query.is_empty() {
-        format!("/api/nots/index/history/{index_id}")
-    } else {
-        format!("/api/nots/index/history/{index_id}?{query}")
-    }
+    let base = format!("/api/nots/index/history/{index_id}");
+    let mut qb = PathQueryBuilder::new(&base, 24);
+    qb.push_opt_display("page", page);
+    qb.push_opt_display("size", size);
+    qb.finish()
 }
 
 /// Groups index history records by `YYYY-MM-DD` business date, sorting and deduplicating each date.
@@ -34,10 +35,11 @@ fn group_index_history_by_date(
     let mut grouped: BTreeMap<String, Vec<IndexHistory>> = BTreeMap::new();
 
     for record in records {
-        grouped
-            .entry(record.business_date.clone())
-            .or_default()
-            .push(record);
+        if let Some(bucket) = grouped.get_mut(&record.business_date) {
+            bucket.push(record);
+        } else {
+            grouped.insert(record.business_date.clone(), vec![record]);
+        }
     }
 
     // Keep each business date's output deterministic and guard against duplicate rows
@@ -61,45 +63,55 @@ impl Client {
         page: Option<u32>,
         size: Option<u32>,
     ) -> Result<IndexHistoryResponse, ClientError> {
-        let response: serde_json::Value = self
-            .get(&index_history_path(index_id, page, size), Some("/indices"))
-            .await?;
-
-        // The exchange occasionally returns `[]` instead of an empty page object when no records exist.
-        match response {
-            serde_json::Value::Array(items) if items.is_empty() => {
-                Ok(IndexHistoryResponse::default())
-            }
-            response => Ok(serde_json::from_value(response)?),
-        }
+        self.index_history_with_timeout(index_id, page, size, None)
+            .await
     }
 
-    /// Downloads the latest business date's history across all main and sector indices into a
-    /// date-named JSON file (`<business_date>.json`).
+    async fn index_history_with_timeout(
+        &self,
+        index_id: u64,
+        page: Option<u32>,
+        size: Option<u32>,
+        timeout: Option<Duration>,
+    ) -> Result<IndexHistoryResponse, ClientError> {
+        let path = index_history_path(index_id, page, size);
+        self.get_or_empty_array(&path, Some("/indices"), timeout)
+            .await
+    }
+
+    /// Downloads the latest business date's history across all main and sector indices into an
+    /// atomic date-named JSON file (`<business_date>.json`).
     ///
-    /// Index IDs are discovered from [`Client::nepse_index`] and [`Client::sector_index`].
+    /// Index IDs are discovered concurrently via [`Client::nepse_index`] and [`Client::sector_index`].
     /// If the service returns no records, an empty JSON array is saved using the local current date.
     pub async fn download_today_index_history(
         &self,
         directory: impl AsRef<Path>,
     ) -> Result<(), ClientError> {
+        let cfg = self.pagination_config();
         let index_ids = self.all_index_ids().await?;
-        let pacer = PageRequestPacer::new();
+        let pacer = PageRequestPacer::new(cfg.request_interval);
         let mut pending = JoinSet::new();
         let mut next_index = 0;
         let mut latest_records = Vec::with_capacity(index_ids.len());
 
         while next_index < index_ids.len() || !pending.is_empty() {
-            while next_index < index_ids.len() && pending.len() < MAX_CONCURRENT_PAGE_REQUESTS {
+            while next_index < index_ids.len() && pending.len() < cfg.max_concurrent_pages {
                 let index_id = index_ids[next_index];
                 let client = self.clone();
                 let pacer = pacer.clone();
+                let timeout = cfg.page_timeout;
                 pending.spawn(async move {
-                    let response = retry_page_request("index history", 1, pacer, || {
-                        let client = client.clone();
-                        async move { client.index_history(index_id, None, Some(1)).await }
-                    })
-                    .await;
+                    let response =
+                        retry_page_request("index history", 1, pacer, timeout, || {
+                            let client = client.clone();
+                            async move {
+                                client
+                                    .index_history_with_timeout(index_id, None, Some(1), Some(timeout))
+                                    .await
+                            }
+                        })
+                        .await;
                     (index_id, response)
                 });
                 next_index += 1;
@@ -118,72 +130,117 @@ impl Client {
             latest_records.extend(response.content);
         }
 
-        let directory = directory.as_ref();
-        tokio::fs::create_dir_all(directory).await?;
-
         // `YYYY-MM-DD` keys sort chronologically in `BTreeMap`, so the last entry is the latest date.
         let (date, records) = group_index_history_by_date(latest_records)
             .into_iter()
             .next_back()
-            .unwrap_or_else(|| (crate::client::date::CivilDate::today_local().to_string(), Vec::new()));
+            .unwrap_or_else(|| (CivilDate::today_local().to_string(), Vec::new()));
 
-        let file_path = directory.join(format!("{date}.json"));
-        let content = serde_json::to_vec_pretty(&records)?;
-        tokio::fs::write(file_path, content).await?;
-        tracing::info!(
-            date = %date,
-            index_count = records.len(),
-            "saved index history"
-        );
+        let index_count = records.len();
+        let estimated = index_count.saturating_mul(ESTIMATED_BYTES_PER_INDEX_RECORD);
+        write_json_entry(directory.as_ref(), date.clone(), records, estimated).await?;
+        tracing::info!(date = %date, index_count, "saved index history");
 
         Ok(())
     }
 
-    /// Downloads the full history for all main and sector indices into date-named JSON files
-    /// (`<business_date>.json`).
+    /// Downloads the full history for all main and sector indices into atomic date-named JSON
+    /// files (`<business_date>.json`).
     ///
-    /// Index IDs are discovered from [`Client::nepse_index`] and [`Client::sector_index`].
-    /// All pages for every index are fetched with bounded concurrency and retry pacing, grouped
-    /// by business date, and written as pretty-printed JSON files sorted by `exchange_index_id`.
+    /// Pipelines requests across all discovered indices through one bounded worker pool and
+    /// shared pacer so worker slots never stall between index boundaries, then groups records by
+    /// business date and writes all files atomically in one blocking I/O batch.
     pub async fn download_index_history(
         &self,
         directory: impl AsRef<Path>,
     ) -> Result<(), ClientError> {
+        let cfg = self.pagination_config();
         let index_ids = self.all_index_ids().await?;
-        let pacer = PageRequestPacer::new();
+        let pacer = PageRequestPacer::new(cfg.request_interval);
+
+        // Work queue holds `(index_id, page)`: `None` fetches page 1 and discovers `total_pages`.
+        let mut queue: VecDeque<(u64, Option<u32>)> =
+            index_ids.iter().copied().map(|id| (id, None)).collect();
+        let mut pending = JoinSet::new();
         let mut all_records = Vec::new();
 
-        for index_id in index_ids {
-            let records = self.fetch_all_history_for_index(index_id, &pacer).await?;
-            tracing::info!(
-                index_id,
-                record_count = records.len(),
-                "fetched index history"
-            );
-            all_records.extend(records);
+        while !queue.is_empty() || !pending.is_empty() {
+            while pending.len() < cfg.max_concurrent_pages {
+                let Some((index_id, page)) = queue.pop_front() else {
+                    break;
+                };
+                let client = self.clone();
+                let pacer = pacer.clone();
+                let timeout = cfg.page_timeout;
+                let log_page = page.map_or(1, |p| p + 1);
+                pending.spawn(async move {
+                    let response =
+                        retry_page_request("index history", log_page, pacer, timeout, || {
+                            let client = client.clone();
+                            async move {
+                                client
+                                    .index_history_with_timeout(
+                                        index_id,
+                                        page,
+                                        Some(500),
+                                        Some(timeout),
+                                    )
+                                    .await
+                            }
+                        })
+                        .await;
+                    (index_id, page, response)
+                });
+            }
+
+            let Some(result) = pending.join_next().await else {
+                break;
+            };
+            let (index_id, page, response) = result?;
+            let response = response?;
+
+            if page.is_none() {
+                if let Ok(total_elements) = usize::try_from(response.total_elements) {
+                    all_records.reserve(total_elements);
+                }
+                for next_page in 1..response.total_pages {
+                    queue.push_back((index_id, Some(next_page)));
+                }
+                tracing::debug!(
+                    index_id,
+                    page = 1,
+                    total_pages = response.total_pages.max(1),
+                    "downloaded index history page"
+                );
+            } else {
+                tracing::debug!(
+                    index_id,
+                    page = page.unwrap_or(0) + 1,
+                    total_pages = response.total_pages,
+                    "downloaded index history page"
+                );
+            }
+
+            all_records.extend(response.content);
         }
 
-        let directory = directory.as_ref();
-        tokio::fs::create_dir_all(directory).await?;
+        let grouped = group_index_history_by_date(all_records);
+        let file_count = grouped.len();
+        let estimated_per_file = index_ids
+            .len()
+            .saturating_mul(ESTIMATED_BYTES_PER_INDEX_RECORD);
+        let entries: Vec<(String, Vec<IndexHistory>)> = grouped.into_iter().collect();
 
-        for (business_date, date_records) in group_index_history_by_date(all_records) {
-            let file_path = directory.join(format!("{business_date}.json"));
-            let content = serde_json::to_vec_pretty(&date_records)?;
-            tokio::fs::write(file_path, content).await?;
-            tracing::info!(
-                date = %business_date,
-                index_count = date_records.len(),
-                "saved index history"
-            );
-        }
+        write_json_entries(directory.as_ref(), entries, estimated_per_file).await?;
+        tracing::info!(date_files = file_count, "saved full index history");
 
         Ok(())
     }
 
-    /// Collects all unique main and sector index IDs in ascending order.
+    /// Collects all unique main and sector index IDs in ascending order concurrently.
     async fn all_index_ids(&self) -> Result<Vec<u64>, ClientError> {
-        let nepse_indices = self.nepse_index().await?;
-        let sector_indices = self.sector_index().await?;
+        let (nepse_indices, sector_indices) =
+            crate::client::try_join2(self.nepse_index(), self.sector_index()).await?;
 
         let mut index_ids = BTreeSet::new();
         for snapshot in nepse_indices {
@@ -195,72 +252,6 @@ impl Client {
         }
 
         Ok(index_ids.into_iter().collect())
-    }
-
-    /// Fetches all pages of history for one `index_id`, preserving page order.
-    ///
-    /// The first page reveals the total page count. Remaining pages are fetched concurrently,
-    /// with no more than [`MAX_CONCURRENT_PAGE_REQUESTS`] requests in flight at a time.
-    async fn fetch_all_history_for_index(
-        &self,
-        index_id: u64,
-        pacer: &PageRequestPacer,
-    ) -> Result<Vec<IndexHistory>, ClientError> {
-        let first_page = retry_page_request("index history", 1, pacer.clone(), || {
-            let client = self.clone();
-            async move { client.index_history(index_id, None, Some(500)).await }
-        })
-        .await?;
-
-        let total_pages = first_page.total_pages;
-        let mut records = first_page.content;
-        let mut next_page = 1;
-        let mut pending = JoinSet::new();
-        let mut page_results = Vec::with_capacity(total_pages.saturating_sub(1) as usize);
-
-        tracing::debug!(
-            index_id,
-            page = 1,
-            total_pages = total_pages.max(1),
-            "downloaded index history page"
-        );
-
-        while next_page < total_pages || !pending.is_empty() {
-            while next_page < total_pages && pending.len() < MAX_CONCURRENT_PAGE_REQUESTS {
-                let page = next_page;
-                let client = self.clone();
-                let pacer = pacer.clone();
-                pending.spawn(async move {
-                    let response = retry_page_request("index history", page + 1, pacer, || {
-                        let client = client.clone();
-                        async move { client.index_history(index_id, Some(page), Some(500)).await }
-                    })
-                    .await;
-                    (page, response)
-                });
-                next_page += 1;
-            }
-
-            let Some(result) = pending.join_next().await else {
-                break;
-            };
-            let (page, response) = result?;
-            let response = response?;
-            page_results.push((page, response.content));
-            tracing::debug!(
-                index_id,
-                page = page + 1,
-                total_pages,
-                "downloaded index history page"
-            );
-        }
-
-        page_results.sort_unstable_by_key(|(page, _)| *page);
-        for (_, page_records) in page_results {
-            records.extend(page_records);
-        }
-
-        Ok(records)
     }
 }
 
