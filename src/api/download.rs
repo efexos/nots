@@ -1,4 +1,4 @@
-//! Shared retry pacing and atomic JSON download persistence via `persistx`.
+//! Shared retry pacing, historical cutoff tracking, and atomic JSON persistence via `persistx`.
 
 use std::future::Future;
 use std::path::Path;
@@ -10,6 +10,13 @@ use serde::Serialize;
 use tokio::time::Instant;
 
 use crate::ClientError;
+
+/// Number of consecutive empty dates before backward historical downloads conclude that no
+/// older data is available.
+pub(super) const EMPTY_DATES_TO_STOP: u8 = 20;
+/// Number of consecutive upstream request errors before historical downloads conclude that
+/// data is only available up to the earliest downloaded date.
+pub(super) const CONSECUTIVE_ERRORS_TO_STOP: u8 = 3;
 
 /// Total attempts (initial try plus retries) before failing a page request.
 const MAX_PAGE_REQUEST_ATTEMPTS: u8 = 6;
@@ -103,7 +110,7 @@ impl RetryKind {
     }
 }
 
-/// Lightweight deterministic-free +/-15% jitter factor in basis points (`850..=1150`).
+/// Lightweight +/-15% jitter factor in basis points (`850..=1150`).
 fn jitter_basis_points(retry: u8) -> u64 {
     let nanos = SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -115,13 +122,139 @@ fn jitter_basis_points(retry: u8) -> u64 {
     850 + (x % 301)
 }
 
+/// Returns `true` when the upstream server explicitly rejected a queried business date as
+/// outside its valid historical retention window (for example, NEPSE's HTTP `500` response
+/// `"Searched Date is not valid."` for dates older than one year).
+pub(super) fn is_invalid_date_error(error: &ClientError) -> bool {
+    let ClientError::HttpError(http_err) = error else {
+        return false;
+    };
+    let Some(status_err) = http_err.status_error() else {
+        return false;
+    };
+    let Ok(body) = status_err.text() else {
+        return false;
+    };
+    let lower = body.to_ascii_lowercase();
+    lower.contains("searched date is not valid")
+        || lower.contains("date is not valid")
+        || lower.contains("invalid date")
+}
+
+/// Returns `true` for upstream HTTP or empty-body request failures that may indicate an
+/// exchange historical retention cutoff, as opposed to local I/O, persistence, or auth errors.
+pub(super) fn is_upstream_request_error(error: &ClientError) -> bool {
+    matches!(
+        error,
+        ClientError::HttpError(_) | ClientError::EmptyResponseBody
+    )
+}
+
+/// Reason a backward historical date walk stopped.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum HistoryStopReason {
+    /// Reached [`EMPTY_DATES_TO_STOP`] consecutive dates with no saved records.
+    ConsecutiveNoData,
+    /// Reached [`CONSECUTIVE_ERRORS_TO_STOP`] consecutive upstream request errors.
+    ConsecutiveRequestErrors,
+}
+
+/// Tracks downloaded date boundaries and consecutive empty/error streaks while walking backward
+/// through historical business dates.
+pub(super) struct HistoryWalkTracker {
+    latest_saved_date: String,
+    earliest_saved_date: String,
+    saved_dates: usize,
+    consecutive_no_data: u8,
+    consecutive_request_errors: u8,
+    last_error: Option<String>,
+}
+
+impl HistoryWalkTracker {
+    /// Starts tracking after the latest available business date has been saved.
+    pub(super) fn new(latest_business_date: String) -> Self {
+        Self {
+            earliest_saved_date: latest_business_date.clone(),
+            latest_saved_date: latest_business_date,
+            saved_dates: 1,
+            consecutive_no_data: 0,
+            consecutive_request_errors: 0,
+            last_error: None,
+        }
+    }
+
+    /// Records a newly saved historical business date and resets all failure/empty streaks.
+    pub(super) fn record_saved(&mut self, date: String) {
+        self.earliest_saved_date = date;
+        self.saved_dates += 1;
+        self.consecutive_no_data = 0;
+        self.consecutive_request_errors = 0;
+    }
+
+    /// Records an empty response for a date (holiday, weekend, or past history boundary).
+    ///
+    /// Returns `Some(HistoryStopReason::ConsecutiveNoData)` when the empty-date threshold is hit.
+    pub(super) fn record_empty(&mut self) -> Option<HistoryStopReason> {
+        self.consecutive_no_data = self.consecutive_no_data.saturating_add(1);
+        self.consecutive_request_errors = 0;
+        if self.consecutive_no_data >= EMPTY_DATES_TO_STOP {
+            Some(HistoryStopReason::ConsecutiveNoData)
+        } else {
+            None
+        }
+    }
+
+    /// Records an upstream request failure for a historical date.
+    ///
+    /// Returns `Some(HistoryStopReason::ConsecutiveRequestErrors)` once consecutive request
+    /// errors reach [`CONSECUTIVE_ERRORS_TO_STOP`], or `Some(HistoryStopReason::ConsecutiveNoData)`
+    /// if alternating empty and failing dates reach [`EMPTY_DATES_TO_STOP`].
+    pub(super) fn record_request_error(&mut self, error: &ClientError) -> Option<HistoryStopReason> {
+        self.consecutive_request_errors = self.consecutive_request_errors.saturating_add(1);
+        self.consecutive_no_data = self.consecutive_no_data.saturating_add(1);
+        self.last_error = Some(error.to_string());
+
+        if self.consecutive_request_errors >= CONSECUTIVE_ERRORS_TO_STOP {
+            Some(HistoryStopReason::ConsecutiveRequestErrors)
+        } else if self.consecutive_no_data >= EMPTY_DATES_TO_STOP {
+            Some(HistoryStopReason::ConsecutiveNoData)
+        } else {
+            None
+        }
+    }
+
+    pub(super) fn latest_saved_date(&self) -> &str {
+        &self.latest_saved_date
+    }
+
+    pub(super) fn earliest_saved_date(&self) -> &str {
+        &self.earliest_saved_date
+    }
+
+    pub(super) const fn saved_dates(&self) -> usize {
+        self.saved_dates
+    }
+
+    pub(super) const fn consecutive_no_data(&self) -> u8 {
+        self.consecutive_no_data
+    }
+
+    pub(super) const fn consecutive_request_errors(&self) -> u8 {
+        self.consecutive_request_errors
+    }
+
+    pub(super) fn last_error(&self) -> Option<&str> {
+        self.last_error.as_deref()
+    }
+}
+
 /// Retries transient transport and upstream throttle failures with jittered exponential backoff.
 ///
 /// The shared pacer spaces request starts while allowing page requests to remain concurrent.
 /// When a page receives a retryable HTTP status (such as NEPSE's rate-limit `404`, `429`, or
 /// `5xx`), the shared pacer is deferred (honoring any `Retry-After` header) so concurrent
-/// workers cool down together before resuming. Authorization and decoding errors return
-/// immediately.
+/// workers cool down together before resuming. Permanent server date-range rejections (such as
+/// `"Searched Date is not valid."`), authorization errors, and decoding errors return immediately.
 pub(super) async fn retry_page_request<T, Request, RequestFuture>(
     operation: &'static str,
     page: u32,
@@ -184,6 +317,10 @@ where
 
 /// Classifies failures that are safe to retry on known paginated GET/read-only POST endpoints.
 fn classify_retryable_error(error: &ClientError) -> Option<RetryKind> {
+    if is_invalid_date_error(error) {
+        return None;
+    }
+
     match error {
         ClientError::HttpError(err) => {
             if let Some(status) = err.status() {
@@ -302,16 +439,20 @@ mod tests {
     use reqkit::{Bytes, HeaderMap, StatusCode, StatusError};
     use std::sync::atomic::{AtomicU8, Ordering};
 
-    fn status_err(code: u16) -> ClientError {
+    fn status_err_with_body(code: u16, body: &'static [u8]) -> ClientError {
         ClientError::HttpError(reqkit::HttpError::Status(Box::new(StatusError::new(
             StatusCode::from_u16(code).unwrap(),
             HeaderMap::new(),
-            Bytes::new(),
+            Bytes::from_static(body),
         ))))
     }
 
+    fn status_err(code: u16) -> ClientError {
+        status_err_with_body(code, b"")
+    }
+
     #[test]
-    fn classifies_retryable_status_and_non_retryable_errors() {
+    fn classifies_retryable_status_invalid_date_and_non_retryable_errors() {
         assert_eq!(
             classify_retryable_error(&status_err(404)),
             Some(RetryKind::Status)
@@ -325,11 +466,25 @@ mod tests {
             Some(RetryKind::Status)
         );
         assert_eq!(
+            classify_retryable_error(&status_err(500)),
+            Some(RetryKind::Status)
+        );
+        // NEPSE's 1-year historical boundary error must NOT be retried.
+        let invalid_date = status_err_with_body(500, b"Searched Date is not valid.");
+        assert!(is_invalid_date_error(&invalid_date));
+        assert_eq!(classify_retryable_error(&invalid_date), None);
+        assert!(is_upstream_request_error(&invalid_date));
+
+        assert_eq!(
             classify_retryable_error(&ClientError::HttpError(reqkit::HttpError::Timeout)),
             Some(RetryKind::Transport)
         );
         assert_eq!(classify_retryable_error(&status_err(400)), None);
         assert_eq!(classify_retryable_error(&ClientError::Unauthorized), None);
+        assert!(!is_upstream_request_error(&ClientError::Unauthorized));
+        assert!(!is_upstream_request_error(&ClientError::Io(
+            std::io::Error::other("disk full")
+        )));
     }
 
     #[tokio::test]
@@ -358,6 +513,86 @@ mod tests {
 
         assert_eq!(result.expect("should succeed on retry"), "ok");
         assert_eq!(attempts.load(Ordering::SeqCst), 2);
+    }
+
+    #[tokio::test]
+    async fn invalid_date_error_fails_fast_without_retrying() {
+        let pacer = PageRequestPacer::new(Duration::from_millis(1));
+        let attempts = Arc::new(AtomicU8::new(0));
+        let attempts_ref = Arc::clone(&attempts);
+
+        let result = retry_page_request::<(), _, _>(
+            "daily prices",
+            1,
+            pacer,
+            Duration::from_secs(5),
+            || {
+                let attempts = Arc::clone(&attempts_ref);
+                async move {
+                    attempts.fetch_add(1, Ordering::SeqCst);
+                    Err(status_err_with_body(500, b"Searched Date is not valid."))
+                }
+            },
+        )
+        .await;
+
+        assert!(result.is_err());
+        assert_eq!(attempts.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn history_walk_tracker_stops_on_consecutive_errors_and_resets_on_success() {
+        let mut tracker = HistoryWalkTracker::new("2026-12-31".to_owned());
+        tracker.record_saved("2025-12-31".to_owned());
+        assert_eq!(tracker.saved_dates(), 2);
+        assert_eq!(tracker.earliest_saved_date(), "2025-12-31");
+
+        let err = status_err_with_body(500, b"Searched Date is not valid.");
+        // Single transient error followed by a valid date resets the error streak.
+        assert_eq!(tracker.record_request_error(&err), None);
+        assert_eq!(tracker.consecutive_request_errors(), 1);
+        tracker.record_saved("2025-12-30".to_owned());
+        assert_eq!(tracker.consecutive_request_errors(), 0);
+        assert_eq!(tracker.earliest_saved_date(), "2025-12-30");
+
+        // Three consecutive request errors stop cleanly at the earliest saved date.
+        assert_eq!(tracker.record_request_error(&err), None);
+        assert_eq!(tracker.record_request_error(&err), None);
+        assert_eq!(
+            tracker.record_request_error(&err),
+            Some(HistoryStopReason::ConsecutiveRequestErrors)
+        );
+        assert_eq!(tracker.earliest_saved_date(), "2025-12-30");
+        assert_eq!(tracker.latest_saved_date(), "2026-12-31");
+        assert!(tracker.last_error().unwrap().contains("Searched Date is not valid."));
+    }
+
+    #[test]
+    fn history_walk_tracker_stops_on_empty_dates_and_alternating_failures() {
+        let mut empty_tracker = HistoryWalkTracker::new("2026-12-29".to_owned());
+        for _ in 0..(EMPTY_DATES_TO_STOP - 1) {
+            assert_eq!(empty_tracker.record_empty(), None);
+        }
+        assert_eq!(
+            empty_tracker.record_empty(),
+            Some(HistoryStopReason::ConsecutiveNoData)
+        );
+
+        // Alternating empty and error dates still terminate at EMPTY_DATES_TO_STOP.
+        let err = status_err(500);
+        let mut alt = HistoryWalkTracker::new("2026-12-29".to_owned());
+        let mut stopped = None;
+        for i in 0..EMPTY_DATES_TO_STOP {
+            stopped = if i % 2 == 0 {
+                alt.record_empty()
+            } else {
+                alt.record_request_error(&err)
+            };
+            if stopped.is_some() {
+                break;
+            }
+        }
+        assert_eq!(stopped, Some(HistoryStopReason::ConsecutiveNoData));
     }
 
     #[tokio::test]

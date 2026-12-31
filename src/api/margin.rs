@@ -9,7 +9,10 @@ use crate::{
     Client, ClientError,
     api::{
         PathQueryBuilder,
-        download::{PageRequestPacer, retry_page_request, write_json_entry},
+        download::{
+            CONSECUTIVE_ERRORS_TO_STOP, EMPTY_DATES_TO_STOP, HistoryStopReason, HistoryWalkTracker,
+            PageRequestPacer, is_upstream_request_error, retry_page_request, write_json_entry,
+        },
     },
     client::date::CivilDate,
     models::margin::{MarginTradeReport, MarginTradesReportResponse},
@@ -102,68 +105,111 @@ impl Client {
         write_json_entry(directory.as_ref(), resolved_date, trades, estimated).await
     }
 
-    /// Downloads recent margin trade reports into atomic date-named JSON files.
+    /// Downloads available margin trade report history into atomic date-named JSON files.
     ///
-    /// Starts with the latest available business date and walks backward until twenty
-    /// consecutive dates return no data, sharing one request pacer across all dates.
+    /// Starts with the latest available business date and walks backward, sharing one request
+    /// pacer across all dates. Stops cleanly and logs the earliest available date once either
+    /// twenty consecutive dates return no data or three consecutive subsequent date requests
+    /// fail with upstream errors. Local I/O, persistence, and authentication failures still
+    /// propagate as errors.
     pub async fn download_margin_trades_history(
         &self,
         directory: impl AsRef<Path>,
     ) -> Result<(), ClientError> {
-        const EMPTY_DATES_TO_STOP: u8 = 20;
-
         let directory = directory.as_ref();
         let pacer = PageRequestPacer::new(self.pagination_config().request_interval);
 
         let latest_trades = self.fetch_all_margin_trades_for_date(None, &pacer).await?;
-        let mut date = if let Some(latest_business_date) =
+        let Some(latest_business_date) =
             latest_trades.first().map(|trade| trade.business_date.clone())
-        {
-            let trade_count = latest_trades.len();
-            let estimated = trade_count.saturating_mul(ESTIMATED_BYTES_PER_MARGIN_TRADE);
-            let next_date = CivilDate::parse(&latest_business_date)?.prev_day()?;
-            write_json_entry(
-                directory,
-                latest_business_date.clone(),
-                latest_trades,
-                estimated,
-            )
-            .await?;
-            tracing::info!(
-                date = %latest_business_date,
-                trade_count,
-                "saved margin trades"
-            );
-            next_date
-        } else {
+        else {
+            tracing::info!("no margin trades returned for latest business date");
             return Ok(());
         };
-        let mut consecutive_empty_dates = 0;
 
-        while consecutive_empty_dates < EMPTY_DATES_TO_STOP {
+        let trade_count = latest_trades.len();
+        let estimated = trade_count.saturating_mul(ESTIMATED_BYTES_PER_MARGIN_TRADE);
+        let mut date = CivilDate::parse(&latest_business_date)?.prev_day()?;
+        write_json_entry(
+            directory,
+            latest_business_date.clone(),
+            latest_trades,
+            estimated,
+        )
+        .await?;
+        tracing::info!(
+            date = %latest_business_date,
+            trade_count,
+            "saved margin trades"
+        );
+
+        let mut tracker = HistoryWalkTracker::new(latest_business_date);
+
+        loop {
             let date_string = date.to_string();
-            let trades = self
+            match self
                 .fetch_all_margin_trades_for_date(Some(&date_string), &pacer)
-                .await?;
-
-            if trades.is_empty() {
-                consecutive_empty_dates += 1;
-                tracing::info!(
-                    date = %date_string,
-                    consecutive_empty_dates,
-                    limit = EMPTY_DATES_TO_STOP,
-                    "no margin trades found"
-                );
-            } else {
-                consecutive_empty_dates = 0;
-                let trade_count = trades.len();
-                let estimated = trade_count.saturating_mul(ESTIMATED_BYTES_PER_MARGIN_TRADE);
-                write_json_entry(directory, date_string.clone(), trades, estimated).await?;
-                tracing::info!(
-                    date = %date_string,
-                    trade_count,
-                    "saved margin trades"
-                );
+                .await
+            {
+                Ok(trades) if trades.is_empty() => {
+                    let stop = tracker.record_empty();
+                    tracing::info!(
+                        date = %date_string,
+                        consecutive_empty_dates = tracker.consecutive_no_data(),
+                        limit = EMPTY_DATES_TO_STOP,
+                        "no margin trades found"
+                    );
+                    if stop.is_some() {
+                        tracing::info!(
+                            earliest_date = %tracker.earliest_saved_date(),
+                            latest_date = %tracker.latest_saved_date(),
+                            saved_dates = tracker.saved_dates(),
+                            "margin trades history download complete; data is available up to earliest_date only"
+                        );
+                        break;
+                    }
+                }
+                Ok(trades) => {
+                    let trade_count = trades.len();
+                    let estimated = trade_count.saturating_mul(ESTIMATED_BYTES_PER_MARGIN_TRADE);
+                    write_json_entry(directory, date_string.clone(), trades, estimated).await?;
+                    tracker.record_saved(date_string.clone());
+                    tracing::info!(
+                        date = %date_string,
+                        trade_count,
+                        "saved margin trades"
+                    );
+                }
+                Err(error) if is_upstream_request_error(&error) => {
+                    let stop = tracker.record_request_error(&error);
+                    tracing::warn!(
+                        date = %date_string,
+                        consecutive_request_errors = tracker.consecutive_request_errors(),
+                        limit = CONSECUTIVE_ERRORS_TO_STOP,
+                        error = %error,
+                        "margin trades request failed for historical date"
+                    );
+                    if let Some(reason) = stop {
+                        let detail = match reason {
+                            HistoryStopReason::ConsecutiveRequestErrors => {
+                                "margin trades history stopped after consecutive request errors; data is available up to earliest_date only"
+                            }
+                            HistoryStopReason::ConsecutiveNoData => {
+                                "margin trades history stopped after consecutive unavailable dates; data is available up to earliest_date only"
+                            }
+                        };
+                        tracing::warn!(
+                            earliest_date = %tracker.earliest_saved_date(),
+                            latest_date = %tracker.latest_saved_date(),
+                            saved_dates = tracker.saved_dates(),
+                            stop_date = %date_string,
+                            last_error = tracker.last_error().unwrap_or(""),
+                            "{detail}"
+                        );
+                        break;
+                    }
+                }
+                Err(error) => return Err(error),
             }
 
             date = date.prev_day()?;

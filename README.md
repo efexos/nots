@@ -111,7 +111,7 @@ Add `nots` and `tokio` to your `Cargo.toml`:
 
 ```toml
 [dependencies]
-nots = "0.7.0"
+nots = "0.7.1"
 tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
 ```
 
@@ -119,7 +119,7 @@ For headless servers/containers without OS keychain dependencies:
 
 ```toml
 [dependencies]
-nots = { version = "0.7.0", default-features = false }
+nots = { version = "0.7.1", default-features = false }
 ```
 
 ### Feature Flags
@@ -209,10 +209,10 @@ async fn main() -> Result<(), ClientError> {
 }
 ```
 
-- **Prices (`download_today_prices`, `download_today_prices_date`):** Uses the `business_date` from the first returned record, or falls back to the current local date (`download_today_prices`) or requested `date` (`download_today_prices_date`) when the response is empty.
+- **Prices (`download_today_prices`, `download_today_prices_date`, `download_price_history`):** Uses the `business_date` from the first returned record, or falls back to the current local date (`download_today_prices`) or requested `date` (`download_today_prices_date`) when the response is empty. `download_price_history` walks backward until 20 consecutive unavailable dates or 3 consecutive upstream request errors (such as NEPSE's one-year `"Searched Date is not valid."` cutoff), stopping cleanly and logging that data is available up to the earliest saved date only.
 - **Floorsheet (`download_today_floorsheet`):** Sorts all fetched trades in place by `(trade_time, contract_id)`, deduplicates by `contract_id`, and saves under the `business_date` from the first trade. If the response is empty, no file is written because no business date is available.
-- **Margin Trades (`download_today_margin_trades`, `download_margin_trades_date`, `download_margin_trades_history`):** Fetches all pages for each date and saves `<business_date>.json` (falling back to the current local date or requested `date` when empty).
-- **Index History (`download_today_index_history`, `download_index_history`):** Discovers all main and sector indices concurrently via `nepse_index()` and `sector_index()`, pipelines all page fetches through a bounded worker pool, groups records by `business_date`, and writes `<business_date>.json` sorted by `exchange_index_id`.
+- **Margin Trades (`download_today_margin_trades`, `download_margin_trades_date`, `download_margin_trades_history`):** Fetches all pages for each date and saves `<business_date>.json` (falling back to the current local date or requested `date` when empty). `download_margin_trades_history` walks backward until 20 consecutive unavailable dates or 3 consecutive upstream request errors, stopping cleanly and logging the earliest available date.
+- **Index History (`download_today_index_history`, `download_index_history`):** Discovers all main and sector indices concurrently via `nepse_index()` and `sector_index()`, pipelines all page fetches through a bounded worker pool, groups records by `business_date`, and writes `<business_date>.json` sorted by `exchange_index_id`. If subsequent upstream page requests fail, already-fetched records are saved and the earliest available date is logged.
 
 ## API Overview
 
@@ -276,7 +276,7 @@ async fn main() -> Result<(), ClientError> {
 | `daily_prices_page(page, size, security_id, business_date)` | `PageResponse<DailyPrice>` | Single page of daily prices with optional filters |
 | `download_today_prices(directory)` | `()` | Fetches all pages for today's prices and saves `<date>.json` |
 | `download_today_prices_date(date, directory)` | `()` | Fetches all pages for `YYYY-MM-DD` and saves `<date>.json` |
-| `download_price_history(directory)` | `()` | Walks backward saving daily price files until 20 empty days |
+| `download_price_history(directory)` | `()` | Walks backward saving daily price files until 20 unavailable dates or 3 consecutive upstream errors (logging the earliest available date) |
 | `floorsheet_page(options)` | `FloorsheetResponse` | Single page of floorsheet trades using `FloorsheetOptions` |
 | `download_today_floorsheet(directory)` | `()` | Fetches all pages for today's floorsheet and saves `<date>.json` |
 
@@ -287,7 +287,7 @@ async fn main() -> Result<(), ClientError> {
 | `margin_trades_report(page, size, business_date)` | `MarginTradesReportResponse` | Paginated margin trades report with optional `YYYY-MM-DD` filter |
 | `download_today_margin_trades(directory)` | `()` | Fetches all pages for today's margin trades and saves `<date>.json` |
 | `download_margin_trades_date(date, directory)` | `()` | Fetches all pages for `YYYY-MM-DD` and saves `<date>.json` |
-| `download_margin_trades_history(directory)` | `()` | Walks backward saving margin trade files until 20 empty days |
+| `download_margin_trades_history(directory)` | `()` | Walks backward saving margin trade files until 20 unavailable dates or 3 consecutive upstream errors (logging the earliest available date) |
 
 ## Error Handling
 

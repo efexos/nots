@@ -10,7 +10,10 @@ use crate::{
     Client, ClientError,
     api::{
         PathQueryBuilder,
-        download::{PageRequestPacer, retry_page_request, write_json_entries, write_json_entry},
+        download::{
+            CONSECUTIVE_ERRORS_TO_STOP, PageRequestPacer, is_upstream_request_error,
+            retry_page_request, write_json_entries, write_json_entry,
+        },
     },
     client::date::CivilDate,
     models::index::{IndexHistory, IndexHistoryResponse},
@@ -144,12 +147,17 @@ impl Client {
         Ok(())
     }
 
-    /// Downloads the full history for all main and sector indices into atomic date-named JSON
+    /// Downloads available history for all main and sector indices into atomic date-named JSON
     /// files (`<business_date>.json`).
     ///
     /// Pipelines requests across all discovered indices through one bounded worker pool and
     /// shared pacer so worker slots never stall between index boundaries, then groups records by
     /// business date and writes all files atomically in one blocking I/O batch.
+    ///
+    /// If subsequent upstream page requests fail (for example, once older pages become
+    /// unavailable after consecutive request errors), already-fetched records are still saved
+    /// and the earliest available date is logged. If no records were retrieved at all, or on
+    /// authentication / local I/O errors, the error is returned.
     pub async fn download_index_history(
         &self,
         directory: impl AsRef<Path>,
@@ -163,6 +171,9 @@ impl Client {
             index_ids.iter().copied().map(|id| (id, None)).collect();
         let mut pending = JoinSet::new();
         let mut all_records = Vec::new();
+        let mut consecutive_request_errors: u8 = 0;
+        let mut failed_requests: usize = 0;
+        let mut last_error: Option<ClientError> = None;
 
         while !queue.is_empty() || !pending.is_empty() {
             while pending.len() < cfg.max_concurrent_pages {
@@ -197,42 +208,100 @@ impl Client {
                 break;
             };
             let (index_id, page, response) = result?;
-            let response = response?;
 
-            if page.is_none() {
-                if let Ok(total_elements) = usize::try_from(response.total_elements) {
-                    all_records.reserve(total_elements);
+            match response {
+                Ok(response) => {
+                    consecutive_request_errors = 0;
+                    if page.is_none() {
+                        if let Ok(total_elements) = usize::try_from(response.total_elements) {
+                            all_records.reserve(total_elements);
+                        }
+                        for next_page in 1..response.total_pages {
+                            queue.push_back((index_id, Some(next_page)));
+                        }
+                        tracing::debug!(
+                            index_id,
+                            page = 1,
+                            total_pages = response.total_pages.max(1),
+                            "downloaded index history page"
+                        );
+                    } else {
+                        tracing::debug!(
+                            index_id,
+                            page = page.unwrap_or(0) + 1,
+                            total_pages = response.total_pages,
+                            "downloaded index history page"
+                        );
+                    }
+                    all_records.extend(response.content);
                 }
-                for next_page in 1..response.total_pages {
-                    queue.push_back((index_id, Some(next_page)));
+                Err(error) if is_upstream_request_error(&error) => {
+                    consecutive_request_errors = consecutive_request_errors.saturating_add(1);
+                    failed_requests += 1;
+                    let page_num = page.map_or(1, |p| p + 1);
+                    tracing::warn!(
+                        index_id,
+                        page = page_num,
+                        consecutive_request_errors,
+                        limit = CONSECUTIVE_ERRORS_TO_STOP,
+                        error = %error,
+                        "index history page request failed"
+                    );
+
+                    // Drop older queued pages for this index once a subsequent page fails.
+                    if let Some(failed_page) = page {
+                        queue.retain(|&(queued_id, queued_page)| {
+                            !(queued_id == index_id
+                                && queued_page.is_some_and(|p| p > failed_page))
+                        });
+                    }
+
+                    last_error = Some(error);
+
+                    if consecutive_request_errors >= CONSECUTIVE_ERRORS_TO_STOP {
+                        queue.clear();
+                        pending.abort_all();
+                        break;
+                    }
                 }
-                tracing::debug!(
-                    index_id,
-                    page = 1,
-                    total_pages = response.total_pages.max(1),
-                    "downloaded index history page"
-                );
-            } else {
-                tracing::debug!(
-                    index_id,
-                    page = page.unwrap_or(0) + 1,
-                    total_pages = response.total_pages,
-                    "downloaded index history page"
-                );
+                Err(error) => return Err(error),
             }
+        }
 
-            all_records.extend(response.content);
+        if all_records.is_empty()
+            && let Some(error) = last_error
+        {
+            return Err(error);
         }
 
         let grouped = group_index_history_by_date(all_records);
         let file_count = grouped.len();
+        let earliest_date = grouped.keys().next().cloned();
+        let latest_date = grouped.keys().next_back().cloned();
         let estimated_per_file = index_ids
             .len()
             .saturating_mul(ESTIMATED_BYTES_PER_INDEX_RECORD);
         let entries: Vec<(String, Vec<IndexHistory>)> = grouped.into_iter().collect();
 
         write_json_entries(directory.as_ref(), entries, estimated_per_file).await?;
-        tracing::info!(date_files = file_count, "saved full index history");
+
+        if failed_requests > 0 {
+            tracing::warn!(
+                date_files = file_count,
+                earliest_date = earliest_date.as_deref().unwrap_or("none"),
+                latest_date = latest_date.as_deref().unwrap_or("none"),
+                failed_requests,
+                last_error = last_error.as_ref().map(ToString::to_string).unwrap_or_default(),
+                "index history stopped after subsequent request errors; data is available up to earliest_date only"
+            );
+        } else {
+            tracing::info!(
+                date_files = file_count,
+                earliest_date = earliest_date.as_deref().unwrap_or("none"),
+                latest_date = latest_date.as_deref().unwrap_or("none"),
+                "saved index history; data is available up to earliest_date only"
+            );
+        }
 
         Ok(())
     }
